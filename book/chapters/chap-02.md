@@ -27,7 +27,7 @@ The `make` targets `vendor`, `lint`, `unit-test`, `mock`, `protogen`, `proto-for
 
 | Tool | Version |
 |---|---|
-| Go | `golang:1.27.2-alpine` |
+| Go | `golang:1.27.4-alpine` |
 | golangci-lint | v2.14.0 |
 | buf | v1.73.0 |
 | mockery | v3.8.1 |
@@ -35,7 +35,7 @@ The `make` targets `vendor`, `lint`, `unit-test`, `mock`, `protogen`, `proto-for
 
 All versions are `ARG` lines in `Dockerfile.tools`, except Go, which is the `FROM` line. CI installs golangci-lint v2.14.0, the same version as the image (`.github/workflows/pr.yml`). Three differences to be aware of:
 
-- The container builds with Go 1.27.2, CI installs Go 1.27.3 (`.github/workflows/pr.yml`), and `go.mod` declares 1.26.0. A local run can therefore use a slightly different toolchain than CI.
+- The container builds with Go 1.27.4, CI installs Go 1.27.3 (`.github/workflows/pr.yml`), and `go.mod` declares 1.27.0. A local run can therefore use a slightly different toolchain than CI.
 - `protoc-gen-go` is installed at `latest`, so regenerating protobuf code on two different days can produce different output.
 - `make unit-test` does not use the image's `GOFLAGS`. The shard containers set `GOFLAGS=-mod=readonly` and `GOTOOLCHAIN=local`, as the CI jobs do, and take their modules from the image's pre-downloaded cache rather than from `vendor/` (`scripts/unit-test.sh`, `Dockerfile.tools`).
 

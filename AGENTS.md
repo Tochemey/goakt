@@ -28,7 +28,7 @@ All code must meet the following standards:
 
 ## 3. Tech Stack & Code Rules
 
-* **Language (Go):** GoAkt is a pure Go library. The minimum supported Go version is the one declared in `go.mod` (currently `go 1.26.0`) and is strictly enforced. You must use Go modules for dependency management.
+* **Language (Go):** GoAkt is a pure Go library. The minimum supported Go version is the one declared in `go.mod` (currently `go 1.27.0`) and is strictly enforced. You must use Go modules for dependency management.
 * **Tests:** Every new feature or bug fix must include unit tests that follow the Testing section of [CODING_STANDARDS.md](CODING_STANDARDS.md).
 * **Dependencies:** Only use dependencies that are already present in the `go.mod` file. If you need to add a new dependency, you must first create an issue to justify its inclusion and get approval from a maintainer.
 * **Coding Standard & Format:** All code must follow [CODING_STANDARDS.md](CODING_STANDARDS.md). `make lint` enforces the formatting and lint rules in it; run it before committing.

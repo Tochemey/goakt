@@ -24,9 +24,13 @@ package nats
 
 import (
 	"context"
+	"crypto/tls"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/nats-io/nats.go"
 	"github.com/stretchr/testify/require"
 )
 
@@ -68,4 +72,83 @@ func TestConfigSanitize(t *testing.T) {
 	require.Equal(t, "custom_bucket", config.Bucket)
 	require.Equal(t, 2*time.Second, config.ConnectTimeout)
 	require.Equal(t, 3*time.Second, config.Timeout)
+}
+
+func TestConfigCredentials(t *testing.T) {
+	emptyFile := filepath.Join(t.TempDir(), "empty.creds")
+	require.NoError(t, os.WriteFile(emptyFile, nil, 0o600))
+
+	testCases := []struct {
+		name   string
+		config Config
+		err    string // expected error fragment, empty when the configuration is valid
+	}{
+		{name: "credentials file", config: Config{CredentialsFile: fixture("user.creds")}},
+		{name: "nkey seed file", config: Config{NKeySeedFile: fixture("user.nk")}},
+		{name: "username and password", config: Config{Username: "goakt", Password: "s3cr3t"}},
+		{name: "token", config: Config{Token: "s3cr3t"}},
+		{name: "TLS with credentials in the URL", config: Config{URL: "nats://user:s3cr3t@127.0.0.1:4222", TLS: &tls.Config{}}}, //nolint:gosec // test address
+		{name: "credentials file and nkey seed file", config: Config{CredentialsFile: fixture("user.creds"), NKeySeedFile: fixture("user.nk")}, err: "only one of"},
+		{name: "credentials file and username", config: Config{CredentialsFile: fixture("user.creds"), Username: "goakt", Password: "s3cr3t"}, err: "only one of"},
+		{name: "credentials file and token", config: Config{CredentialsFile: fixture("user.creds"), Token: "s3cr3t"}, err: "only one of"},
+		{name: "nkey seed file and username", config: Config{NKeySeedFile: fixture("user.nk"), Username: "goakt", Password: "s3cr3t"}, err: "only one of"},
+		{name: "nkey seed file and token", config: Config{NKeySeedFile: fixture("user.nk"), Token: "s3cr3t"}, err: "only one of"},
+		{name: "username and token", config: Config{Username: "goakt", Password: "s3cr3t", Token: "s3cr3t"}, err: "only one of"},
+		{name: "username without password", config: Config{Username: "goakt"}, err: "must be set together"},
+		{name: "password without username", config: Config{Password: "s3cr3t"}, err: "must be set together"},
+		{name: "token and credentials in the URL", config: Config{URL: "nats://user:s3cr3t@127.0.0.1:4222", Token: "s3cr3t"}, err: "cannot be set both"},                              //nolint:gosec // test address
+		{name: "token and credentials in the second URL", config: Config{URL: "nats://127.0.0.1:4222,nats://user:s3cr3t@127.0.0.1:4223", Token: "s3cr3t"}, err: "cannot be set both"}, //nolint:gosec // test address
+		{name: "missing credentials file", config: Config{CredentialsFile: fixture("missing.creds")}, err: "invalid CredentialsFile"},
+		{name: "nkey seed file as credentials file", config: Config{CredentialsFile: fixture("user.nk")}, err: "invalid CredentialsFile"},
+		{name: "empty credentials file", config: Config{CredentialsFile: emptyFile}, err: "invalid CredentialsFile"},
+		{name: "missing nkey seed file", config: Config{NKeySeedFile: fixture("missing.nk")}, err: "invalid NKeySeedFile"},
+		{name: "nkey seed file without a seed", config: Config{NKeySeedFile: fixture("token.conf")}, err: "invalid NKeySeedFile"},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			config := tc.config
+			config.TTL = time.Second
+
+			if config.URL == "" {
+				config.URL = "nats://127.0.0.1:4222"
+			}
+
+			config.Sanitize()
+			err := config.Validate()
+			if tc.err == "" {
+				require.NoError(t, err)
+				return
+			}
+
+			require.ErrorContains(t, err, tc.err)
+			require.NotContains(t, err.Error(), "s3cr3t")
+		})
+	}
+}
+
+func TestConfigApplySecurity(t *testing.T) {
+	t.Run("no setting leaves the options unchanged", func(t *testing.T) {
+		config := &Config{URL: "nats://127.0.0.1:4222"}
+		opts := nats.GetDefaultOptions()
+		require.NoError(t, config.applySecurity(&opts))
+		require.Equal(t, nats.GetDefaultOptions(), opts)
+	})
+
+	t.Run("the caller's TLS configuration is cloned", func(t *testing.T) {
+		config := &Config{TLS: &tls.Config{ServerName: "nats.local"}} //nolint:gosec // never used for a handshake
+		opts := nats.GetDefaultOptions()
+		require.NoError(t, config.applySecurity(&opts))
+		require.True(t, opts.Secure)
+		require.NotSame(t, config.TLS, opts.TLSConfig)
+		require.Equal(t, "nats.local", opts.TLSConfig.ServerName)
+	})
+
+	t.Run("configurations stay comparable", func(t *testing.T) {
+		first, second := Config{Token: "a"}, Config{Token: "a"}
+		require.True(t, first == second)
+
+		second.Token = "b"
+		require.False(t, first == second)
+	})
 }

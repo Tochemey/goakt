@@ -24,7 +24,7 @@
 
 ## The model
 
-GoAkt is a Go library (module `github.com/tochemey/goakt/v4`, `go.mod`) that implements the actor model. Its minimum Go version is 1.26.0.
+GoAkt is a Go library (module `github.com/tochemey/goakt/v4`, `go.mod`) that implements the actor model. Its minimum Go version is 1.27.0.
 
 An **actor** is a value that implements three methods (`Actor` in `actor/actor.go`):
 
@@ -113,10 +113,10 @@ Line counts, taken over the files that `git ls-files --cached --others --exclude
 | `stream` | Reactive streams on top of actors | 9,710 | 9,547 |
 | `internal/remoteclient` | Outbound remoting client | 6,639 | 8,178 |
 | `internal/cluster` | Cluster membership state, partitioning, registry stores | 3,667 | 7,933 |
-| `discovery/...` | Discovery providers: consul, dnssd, etcd, kubernetes, mdns, nats, selfmanaged, static | 3,303 | 3,835 |
+| `discovery/...` | Discovery providers: consul, dnssd, etcd, kubernetes, mdns, nats, selfmanaged, static | 3,472 | 4,306 |
 | `remote` | Public remoting configuration and serializers | 2,818 | 2,178 |
 | `crdt` | CRDT data types | 2,236 | 3,223 |
-| `datacenter/...` | Multi-datacenter configuration and control planes (etcd, NATS) | 1,589 | 3,053 |
+| `datacenter/...` | Multi-datacenter configuration and control planes (etcd, NATS) | 1,709 | 3,356 |
 | `log` | Logger interface and implementation | 1,584 | 2,147 |
 | `testkit` | Test helpers for actor code | 1,558 | 1,388 |
 | `client` | Standalone client | 1,165 | 2,424 |
@@ -124,7 +124,7 @@ Line counts, taken over the files that `git ls-files --cached --others --exclude
 | `breaker` | Circuit breaker | 792 | 1,074 |
 | `internal/internalpb` | Generated protobuf code | 15,690 | 0 |
 
-In total there are about 108,800 hand-written source lines (excluding `playground/`, `mocks/`, `benchmark/`, `vendor/` and generated code) and about 178,300 test lines (excluding `vendor/`). `actor` alone holds about 48% of the source and 59% of the tests. Becoming fluent in GoAkt mostly means becoming fluent in `actor`.
+In total there are about 109,100 hand-written source lines (excluding `playground/`, `mocks/`, `benchmark/`, `vendor/` and generated code) and about 179,000 test lines (excluding `vendor/`). `actor` alone holds about 48% of the source and 59% of the tests. Becoming fluent in GoAkt mostly means becoming fluent in `actor`.
 
 ### Dependency layers
 
@@ -174,7 +174,7 @@ Users cannot import anything under `internal/`, and the generated protobuf code 
 | `mocks/` | Generated mocks for six interfaces in five packages (`.mockery.yml`) |
 | `playground/` | Standalone `package main` programs, most named after a GitHub issue they reproduce |
 | `benchmark/` | The benchmark suite (`bench_*_test.go` files and `doc.md`) |
-| `test/data/` | Test fixtures: TLS certificates, generated test protobufs |
+| `test/data/` | Test fixtures: TLS certificates, NATS credentials, generated test protobufs |
 | `docs/` | The Mintlify documentation site |
 | `book/` | This book |
 | `vendor/` | Not committed (it is in `.gitignore`); created by `make vendor` ([Chapter 2](chap-02.md)) |
