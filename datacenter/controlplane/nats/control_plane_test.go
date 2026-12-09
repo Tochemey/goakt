@@ -24,6 +24,8 @@ package nats
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"regexp"
 	"sync/atomic"
@@ -38,6 +40,7 @@ import (
 	"github.com/tochemey/goakt/v4/datacenter"
 	gerrors "github.com/tochemey/goakt/v4/errors"
 	"github.com/tochemey/goakt/v4/internal/pause"
+	"github.com/tochemey/goakt/v4/internal/tlstest"
 )
 
 var bucketNameSanitizer = regexp.MustCompile(`[^a-zA-Z0-9_-]+`)
@@ -1523,6 +1526,124 @@ func TestNewControlPlaneWithInjectedDependencies(t *testing.T) {
 	record.State = datacenter.DataCenterActive
 	_, _, err = cp.Register(context.Background(), record)
 	require.NoError(t, err)
+}
+
+func TestNewControlPlaneAuthentication(t *testing.T) {
+	testCases := []struct {
+		name         string
+		serverConfig string
+		valid        func(*Config) // sets a credential the server accepts
+		invalid      func(*Config) // sets a credential the server rejects
+	}{
+		{
+			name:         "username and password",
+			serverConfig: "password.conf",
+			valid:        func(c *Config) { c.Username, c.Password = "goakt", "s3cr3t" },
+			invalid:      func(c *Config) { c.Username, c.Password = "goakt", "wrong" },
+		},
+		{
+			name:         "token",
+			serverConfig: "token.conf",
+			valid:        func(c *Config) { c.Token = "s3cr3t" },
+			invalid:      func(c *Config) { c.Token = "wrong" },
+		},
+		{
+			name:         "nkey seed file",
+			serverConfig: "nkey.conf",
+			valid:        func(c *Config) { c.NKeySeedFile = fixture("user.nk") },
+			invalid:      func(c *Config) { c.NKeySeedFile = fixture("unknown.nk") },
+		},
+		{
+			name:         "credentials file",
+			serverConfig: "operator.conf",
+			valid:        func(c *Config) { c.CredentialsFile = fixture("user.creds") },
+			invalid:      func(c *Config) { c.CredentialsFile = fixture("unknown.creds") },
+		},
+		{
+			name:         "username and password in the URL",
+			serverConfig: "password.conf",
+			valid:        func(c *Config) { c.URL = natsScheme + "goakt:s3cr3t@" + c.URL[len(natsScheme):] },
+			invalid:      func(c *Config) { c.URL = natsScheme + "goakt:wrong@" + c.URL[len(natsScheme):] },
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := startSecuredNatsServer(t, tc.serverConfig, nil)
+
+			config := securedConfig(server, natsScheme)
+			tc.valid(config)
+			requireRoundTrip(t, config)
+
+			config = securedConfig(server, natsScheme)
+			tc.invalid(config)
+			_, err := NewControlPlane(config)
+			require.ErrorIs(t, err, nats.ErrAuthorization)
+		})
+	}
+
+	t.Run("no credential", func(t *testing.T) {
+		server := startSecuredNatsServer(t, "password.conf", nil)
+		_, err := NewControlPlane(securedConfig(server, natsScheme))
+		require.ErrorIs(t, err, nats.ErrAuthorization)
+	})
+
+	t.Run("credentials in a malformed URL are not in the error", func(t *testing.T) {
+		// each character ends or breaks the credentials unless it is percent-encoded
+		for _, character := range []string{"%zz", "/", "#", "?", " "} {
+			_, err := NewControlPlane(&Config{URL: "nats://goakt:s3cr3t" + character + "pwd@127.0.0.1:4222", TTL: time.Second})
+			require.ErrorContains(t, err, "invalid nats server URL")
+			require.NotContains(t, err.Error(), "s3cr3t")
+			require.NotContains(t, err.Error(), "%zz")
+		}
+	})
+}
+
+func TestNewControlPlaneTLS(t *testing.T) {
+	info, err := tlstest.Load(certsDir)
+	require.NoError(t, err)
+
+	serverTLS := info.ServerConfig.Clone()
+	serverTLS.ClientAuth = tls.NoClientCert
+
+	withoutCertificate := info.ClientConfig.Clone()
+	withoutCertificate.Certificates = nil
+
+	untrusted := info.ClientConfig.Clone()
+	untrusted.RootCAs = x509.NewCertPool()
+
+	testCases := []struct {
+		name   string
+		server *tls.Config
+		scheme string
+		client *tls.Config
+		err    string // expected error fragment, empty when the connection succeeds
+	}{
+		{name: "private CA", server: serverTLS, scheme: tlsScheme, client: withoutCertificate},
+		{name: "private CA with the nats scheme", server: serverTLS, scheme: natsScheme, client: withoutCertificate},
+		{name: "untrusted CA", server: serverTLS, scheme: tlsScheme, client: untrusted, err: "failed to verify certificate"},
+		{name: "client certificate", server: info.ServerConfig, scheme: tlsScheme, client: info.ClientConfig},
+		{name: "missing client certificate", server: info.ServerConfig, scheme: tlsScheme, client: withoutCertificate, err: "certificate required"},
+		{name: "server without TLS", scheme: natsScheme, client: withoutCertificate, err: nats.ErrSecureConnWanted.Error()},
+		{name: "TLS scheme with a server without TLS", scheme: tlsScheme, err: nats.ErrSecureConnWanted.Error()},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := startSecuredNatsServer(t, "operator.conf", tc.server)
+			config := securedConfig(server, tc.scheme)
+			config.CredentialsFile = fixture("user.creds")
+			config.TLS = tc.client
+
+			if tc.err == "" {
+				requireRoundTrip(t, config)
+				return
+			}
+
+			_, err := NewControlPlane(config)
+			require.ErrorContains(t, err, tc.err)
+		})
+	}
 }
 
 func MockControlPlane(t *testing.T, natsURL string) *ControlPlane {

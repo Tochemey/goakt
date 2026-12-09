@@ -26,6 +26,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -86,9 +87,9 @@ func newControlPlane(config *Config, conn *nats.Conn, kv nats.KeyValue) (*Contro
 	}
 
 	var err error
-	conn, err = nats.Connect(config.URL, nats.Timeout(config.ConnectTimeout))
+	conn, err = nats.Connect(config.URL, nats.Timeout(config.ConnectTimeout), config.applySecurity)
 	if err != nil {
-		return nil, fmt.Errorf("controlplane/nats: connect: %w", err)
+		return nil, fmt.Errorf("controlplane/nats: connect: %w", redactURLError(err))
 	}
 
 	js, err := conn.JetStream()
@@ -500,4 +501,15 @@ func isRevisionConflict(err error) bool {
 		return true
 	}
 	return false
+}
+
+// redactURLError replaces the error of a server URL that cannot be parsed. That error quotes the
+// URL, and its cause can quote a part of the password, so neither is kept.
+func redactURLError(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return errors.New("invalid nats server URL: special characters in credentials must be percent-encoded")
+	}
+
+	return err
 }

@@ -67,6 +67,53 @@ natsCfg.Sanitize()
 cp, err := nats.NewControlPlane(natsCfg)
 ```
 
+The connection can be encrypted and authenticated with these fields:
+
+- **TLS**: Optional. Client TLS. Set `RootCAs` to trust a private CA and `Certificates` to present a client certificate for mutual TLS. When set, the connection requires TLS whatever the URL scheme.
+- **CredentialsFile**: Optional. The path to a `.creds` file holding a user JWT and its NKey seed. The file is read again on every reconnect, so replacing it rotates the credential. Environment variables and a leading `~` in the path are expanded.
+- **NKeySeedFile**: Optional. The path to a file holding an NKey user seed. The path is used as given, without expansion.
+- **Username** and **Password**: Optional. User and password authentication. Set both, and pair them with TLS because the password is sent to the server.
+- **Token**: Optional. Token authentication.
+
+Set only one of `CredentialsFile`, `NKeySeedFile`, `Username` with `Password`, and `Token`, and do not combine it with
+credentials in the URL.
+
+```go NATS with TLS and authentication
+import (
+    "crypto/tls"
+    "crypto/x509"
+    "log"
+    "os"
+    "time"
+
+    "github.com/tochemey/goakt/v4/datacenter/controlplane/nats"
+)
+
+caPEM, err := os.ReadFile("/etc/nats/ca.pem")
+if err != nil {
+    log.Fatal(err)
+}
+
+rootCAs := x509.NewCertPool()
+if !rootCAs.AppendCertsFromPEM(caPEM) {
+    log.Fatal("no certificate found in /etc/nats/ca.pem")
+}
+
+natsCfg := &nats.Config{
+    URL:             "tls://nats.example.com:4222",
+    TTL:             30 * time.Second,
+    TLS:             &tls.Config{RootCAs: rootCAs, MinVersion: tls.VersionTLS12},
+    CredentialsFile: "/etc/nats/goakt.creds",
+}
+cp, err := nats.NewControlPlane(natsCfg)
+```
+
+<Warning>
+  Do not run an unauthenticated NATS server in production: anyone who can connect to it can read,
+  overwrite and delete the datacenter records.
+  Do not set `InsecureSkipVerify` in the TLS configuration either, as the client would then accept any server.
+</Warning>
+
 ### etcd
 
 ```go etcd

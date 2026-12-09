@@ -25,6 +25,7 @@ package nats
 import (
 	"errors"
 	"net"
+	"net/url"
 	"strconv"
 	"sync"
 	"time"
@@ -124,6 +125,12 @@ func (d *Discovery) Initialize() error {
 	opts.Name = d.address
 	opts.ReconnectWait = d.config.ReconnectWait
 	opts.MaxReconnect = -1
+	opts.DisconnectedErrCB = d.handleDisconnect
+	opts.ClosedCB = d.handleClosed
+
+	if err := d.config.applySecurity(&opts); err != nil {
+		return err
+	}
 
 	var (
 		connection *nats.Conn
@@ -141,7 +148,7 @@ func (d *Discovery) Initialize() error {
 		}
 		return nil
 	}); err != nil {
-		return err
+		return redactURLError(err)
 	}
 
 	// create the NATs connection
@@ -324,5 +331,36 @@ func (d *Discovery) Close() error {
 	err := d.connection.Flush()
 	d.connection.Close()
 	d.connection = nil
+	return err
+}
+
+// handleDisconnect logs the loss of the connection to the NATS server.
+// nats.go reports no error when Close ends the connection.
+func (d *Discovery) handleDisconnect(_ *nats.Conn, err error) {
+	if err != nil {
+		d.logger.Warnf("disconnected from the NATS server: %v", err)
+	}
+}
+
+// handleClosed logs the end of the connection, after which nats.go no longer reconnects.
+// Close clears initialized before it closes the connection, so a closure seen while the
+// provider is initialized is one that nats.go decided on, such as a rejected credential.
+func (d *Discovery) handleClosed(conn *nats.Conn) {
+	if d.initialized.Load() {
+		d.logger.Errorf("the NATS connection is closed and peer discovery has stopped: %v", conn.LastError())
+		return
+	}
+
+	d.logger.Debug("the NATS connection is closed")
+}
+
+// redactURLError replaces the error of a server URL that cannot be parsed. That error quotes the
+// URL, and its cause can quote a part of the password, so neither is kept.
+func redactURLError(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return errors.New("invalid nats server URL: special characters in credentials must be percent-encoded")
+	}
+
 	return err
 }

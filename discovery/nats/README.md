@@ -11,10 +11,10 @@ messaging.
 ```
     +---------------------+  DiscoverPeers()   +---------------------+
     | discovery.Provider  |  returns []string  |       Olric         |
-    | (nats)              |  host:discoveryPort | (cluster engine)    |
+    | (nats)              |  host:discoveryPort | (cluster engine)   |
     +---------------------+ -----------------> +---------------------+
               |                                         |
-              |  Register / Subscribe                    v
+              |  Register / Subscribe                   v
               |  PublishRequest / Reply          +---------------+
               v                                  |  Memberlist   |
     +---------------------+                      |  (gossip)     |
@@ -89,15 +89,24 @@ type Provider interface {
 
 ```go
 type Config struct {
-    NatsServer       string        // Required. NATS server URL (e.g. nats://host:port).
+    NatsServer       string        // Required. NATS server URL (nats://host:port or tls://host:port).
     NatsSubject      string        // Required. Subject for discovery messages.
     Host             string        // Required. This node's host.
     DiscoveryPort    int           // Required. This node's discovery port.
     Timeout          time.Duration // Optional. Discovery timeout. Default 1s.
     MaxJoinAttempts  int           // Optional. Max connection attempts. Default 5.
     ReconnectWait    time.Duration // Optional. Reconnect backoff. Default 2s.
+    TLS              *tls.Config   // Optional. Client TLS: private CA, client certificate.
+    CredentialsFile  string        // Optional. Path to a .creds file (user JWT and NKey seed).
+    NKeySeedFile     string        // Optional. Path to an NKey user seed file.
+    Username         string        // Optional. Set together with Password.
+    Password         string        // Optional. Set together with Username.
+    Token            string        // Optional. Authentication token.
 }
 ```
+
+Only one of `CredentialsFile`, `NKeySeedFile`, `Username`/`Password` and `Token` can be set, and not along with
+credentials in `NatsServer`.
 
 ### Example
 
@@ -129,6 +138,7 @@ discovery/nats/
 ├── option.go         # Options (e.g. WithLogger)
 ├── config_test.go
 ├── discovery_test.go
+├── mocks_test.go
 ├── option_test.go
 └── README.md
 ```

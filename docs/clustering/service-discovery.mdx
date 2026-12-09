@@ -119,14 +119,24 @@ Each node subscribes to the configured subject and answers discovery requests wi
 `DiscoverPeers` publishes a request on that subject and collects the answers for the configured timeout. On shutdown
 the node publishes a departure message. All nodes of one cluster must use the same subject.
 
-- **NatsServer**: Required. The server address, in the form `nats://host:port`.
+- **NatsServer**: Required. The server address, in the form `nats://host:port` or `tls://host:port`.
 - **NatsSubject**: Required. The subject the cluster uses for discovery traffic.
 - **Host** and **DiscoveryPort**: Required. The address this node advertises.
 - **Timeout**: How long `DiscoverPeers` waits for answers. Default 1s.
 - **MaxJoinAttempts**: How many times to try connecting to the NATS server before giving up. Default 5.
 - **ReconnectWait**: The backoff between connection attempts. Default 2s.
+- **TLS**: Optional. Client TLS. Set `RootCAs` to trust a private CA and `Certificates` to present a client certificate for mutual TLS. When set, the connection requires TLS whatever the URL scheme.
+- **CredentialsFile**: Optional. The path to a `.creds` file holding a user JWT and its NKey seed. The file is read again on every reconnect, so replacing it rotates the credential. Environment variables and a leading `~` in the path are expanded.
+- **NKeySeedFile**: Optional. The path to a file holding an NKey user seed. The path is used as given, without expansion.
+- **Username** and **Password**: Optional. User and password authentication. Set both, and pair them with TLS because the password is sent to the server.
+- **Token**: Optional. Token authentication.
 
-`NewDiscovery` also accepts `nats.WithLogger` to route the provider's logs to your logger.
+Set only one of `CredentialsFile`, `NKeySeedFile`, `Username` with `Password`, and `Token`, and do not combine it with
+credentials in the server address.
+
+`NewDiscovery` also accepts `nats.WithLogger` to route the provider's logs to your logger. The provider logs a warning
+when it loses the connection, and an error when the connection closes for good, for example because the server rejected
+an expired credential. Peer discovery stops working at that point.
 
 ```go NATS
 import "github.com/tochemey/goakt/v4/discovery/nats"
@@ -139,6 +149,46 @@ config := &nats.Config{
 }
 provider := nats.NewDiscovery(config)
 ```
+
+To connect to a server that uses a private CA and requires a credentials file:
+
+```go NATS with TLS and authentication
+import (
+    "crypto/tls"
+    "crypto/x509"
+    "log"
+    "os"
+
+    "github.com/tochemey/goakt/v4/discovery/nats"
+)
+
+caPEM, err := os.ReadFile("/etc/nats/ca.pem")
+if err != nil {
+    log.Fatal(err)
+}
+
+rootCAs := x509.NewCertPool()
+if !rootCAs.AppendCertsFromPEM(caPEM) {
+    log.Fatal("no certificate found in /etc/nats/ca.pem")
+}
+
+config := &nats.Config{
+    NatsServer:      "tls://nats.example.com:4222",
+    NatsSubject:     "goakt-discovery",
+    Host:            "10.0.0.1",
+    DiscoveryPort:   4042,
+    TLS:             &tls.Config{RootCAs: rootCAs, MinVersion: tls.VersionTLS12},
+    CredentialsFile: "/etc/nats/goakt.creds",
+}
+provider := nats.NewDiscovery(config)
+```
+
+<Warning>
+  Do not run an unauthenticated NATS server in production: anyone who can connect to it can answer
+  discovery requests and inject peer addresses. Restrict what the GoAkt user may publish and subscribe to with
+  [NATS authorization](https://docs.nats.io/learn/security/authorization).
+  Do not set `InsecureSkipVerify` in the TLS configuration either, as the client would then accept any server.
+</Warning>
 
 ### mDNS
 

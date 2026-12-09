@@ -165,6 +165,10 @@ Both shipped implementations follow the same scheme:
 | `Timeout` | 5 s | > 0 |
 | `ConnectTimeout` | 5 s | > 0 |
 | `Context` | `context.Background()` | none |
+| `TLS` | none | none |
+| `CredentialsFile`, `NKeySeedFile`, `Username` with `Password`, `Token` | none | at most one of the four, not combined with credentials in `URL`; a file must be readable and hold the credential |
+
+`Config.applySecurity` turns the last two rows into `nats.go` options, with a clone of the TLS configuration. With all of them empty the connection is the plain one, and credentials in `URL` work without any of these fields. The discovery provider has the same fields and rules ([Chapter 19, §19.4](chap-19.md#194-the-eight-providers)).
 
 **Construction.** `NewControlPlane` sanitizes and validates the config, connects with `ConnectTimeout`, and looks the bucket up. If it does not exist it creates it with `TTL` as the bucket TTL; if a concurrent creator won (`nats.ErrStreamNameAlreadyInUse`) it looks it up again. An existing bucket is used as it is, with whatever TTL it was created with. `Close` closes the connection and may be called twice.
 
@@ -456,6 +460,7 @@ If the cross-datacenter step returns any error, `remoteTellGrain` and `remoteAsk
 | NATS: `Heartbeat` and `SetState` return a higher version, a conflict on a wrong version and not-found on a missing record | `TestControlPlaneHeartbeat` and `TestControlPlaneSetState` in `datacenter/controlplane/nats/control_plane_test.go` |
 | NATS: `ListActive` skips non-active and expired records and sorts by version | `TestControlPlaneListActiveFiltersNonActive`, `TestControlPlaneListActiveFiltersExpiredLease` and `TestControlPlaneListActiveMultiple` in `datacenter/controlplane/nats/control_plane_test.go` |
 | NATS: the watch reports puts as upserts and deletes and purges as deletes naming the record | `TestControlPlaneWatch`, `TestControlPlaneWatchDelete` and `TestControlPlaneWatchPurge` in `datacenter/controlplane/nats/control_plane_test.go` |
+| NATS: a control plane connects with each kind of credential, over TLS with a private CA and with a client certificate, and fails with a wrong credential, an untrusted CA or a missing client certificate | `TestNewControlPlaneAuthentication` and `TestNewControlPlaneTLS` in `datacenter/controlplane/nats/control_plane_test.go` |
 | NATS: a second control plane reuses an existing bucket | `TestControlPlaneBucketAlreadyExists` in `datacenter/controlplane/nats/control_plane_test.go` |
 | etcd: `Register` and `ListActive` round-trip an active record; a wrong version is a conflict; an empty state is stored as `REGISTERED` | `TestControlPlaneRegisterAndListActive`, `TestControlPlaneRegisterConflict` and `TestControlPlaneRegisterDefaultsState` in `datacenter/controlplane/etcd/control_plane_test.go` |
 | etcd: `Heartbeat` refuses a record without a lease and reports conflicts and missing records; `SetState` reports conflicts and missing records | `TestControlPlaneHeartbeat` and `TestControlPlaneSetState` in `datacenter/controlplane/etcd/control_plane_test.go` |
