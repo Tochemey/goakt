@@ -45,7 +45,7 @@ Counted over the committed `_test.go` files outside `vendor/` and `playground/`:
 | Measure | Value |
 |---|---|
 | Test files | 335, in 53 packages |
-| Test lines | 179,023 |
+| Test lines | 179,027 |
 | Top-level `Test` functions | 3,139, three of them `TestMain` |
 | `Benchmark` functions | 114 |
 | `Fuzz` and `Example` functions | none |

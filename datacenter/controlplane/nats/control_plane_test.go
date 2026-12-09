@@ -1617,13 +1617,15 @@ func TestNewControlPlaneTLS(t *testing.T) {
 		server *tls.Config
 		scheme string
 		client *tls.Config
-		err    string // expected error fragment, empty when the connection succeeds
+		err    string // pattern of the expected error, empty when the connection succeeds
 	}{
 		{name: "private CA", server: serverTLS, scheme: tlsScheme, client: withoutCertificate},
 		{name: "private CA with the nats scheme", server: serverTLS, scheme: natsScheme, client: withoutCertificate},
 		{name: "untrusted CA", server: serverTLS, scheme: tlsScheme, client: untrusted, err: "failed to verify certificate"},
 		{name: "client certificate", server: info.ServerConfig, scheme: tlsScheme, client: info.ClientConfig},
-		{name: "missing client certificate", server: info.ServerConfig, scheme: tlsScheme, client: withoutCertificate, err: "certificate required"},
+		// TLS 1.3 clients end the handshake before the server checks their certificate, so the
+		// refusal reaches them as an alert or as a closed connection, depending on timing
+		{name: "missing client certificate", server: info.ServerConfig, scheme: tlsScheme, client: withoutCertificate, err: "certificate required|after TLS handshake"},
 		{name: "server without TLS", scheme: natsScheme, client: withoutCertificate, err: nats.ErrSecureConnWanted.Error()},
 		{name: "TLS scheme with a server without TLS", scheme: tlsScheme, err: nats.ErrSecureConnWanted.Error()},
 	}
@@ -1641,7 +1643,7 @@ func TestNewControlPlaneTLS(t *testing.T) {
 			}
 
 			_, err := NewControlPlane(config)
-			require.ErrorContains(t, err, tc.err)
+			require.Regexp(t, tc.err, err)
 		})
 	}
 }
