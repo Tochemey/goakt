@@ -1906,15 +1906,15 @@ func (_mock *Client) RemoteState(ctx context.Context, host string, port int, nam
 
 	var r0 bool
 	var r1 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, int, string, remote.ActorState) (bool, error)); ok {
+	if returnFunc, ok1 := ret.Get(0).(func(context.Context, string, int, string, remote.ActorState) (bool, error)); ok1 {
 		return returnFunc(ctx, host, port, name, state)
 	}
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, int, string, remote.ActorState) bool); ok {
+	if returnFunc, ok1 := ret.Get(0).(func(context.Context, string, int, string, remote.ActorState) bool); ok1 {
 		r0 = returnFunc(ctx, host, port, name, state)
 	} else {
 		r0 = ret.Get(0).(bool)
 	}
-	if returnFunc, ok := ret.Get(1).(func(context.Context, string, int, string, remote.ActorState) error); ok {
+	if returnFunc, ok1 := ret.Get(1).(func(context.Context, string, int, string, remote.ActorState) error); ok1 {
 		r1 = returnFunc(ctx, host, port, name, state)
 	} else {
 		r1 = ret.Error(1)

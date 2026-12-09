@@ -208,6 +208,11 @@ func (x *MockDMap) GetPut(ctx context.Context, key string, value any) (*olric.Ge
 	panic("unexpected call to GetPut")
 }
 
+// CompareAndSwap panics because no test exercises it.
+func (x *MockDMap) CompareAndSwap(ctx context.Context, key string, expected []byte, value any, options ...olric.PutOption) (bool, *olric.GetResponse, error) {
+	panic("unexpected call to CompareAndSwap")
+}
+
 // IncrByFloat panics because no test exercises it.
 func (x *MockDMap) IncrByFloat(ctx context.Context, key string, delta float64) (float64, error) {
 	panic("unexpected call to IncrByFloat")
