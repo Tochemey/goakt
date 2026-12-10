@@ -85,10 +85,10 @@ type Config struct {
     Host          string          // Required. This node's host.
     DiscoveryPort int             // Required. This node's discovery port.
     TTL           int64           // Required. Lease TTL in seconds.
-    TLS           *tls.Config    // Optional. TLS config.
+    TLS           *tls.Config    // Optional. TLS config. Use https:// endpoints.
     DialTimeout   time.Duration   // Required. Connection timeout.
-    Username      string          // Optional. Auth username.
-    Password      string          // Optional. Auth password.
+    Username      string          // Optional. Auth username. Set with Password.
+    Password      string          // Optional. Auth password. Set with Username.
     Timeout       time.Duration   // Optional. Operation timeout.
 }
 ```

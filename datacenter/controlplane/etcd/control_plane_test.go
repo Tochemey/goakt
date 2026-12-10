@@ -24,6 +24,7 @@ package etcd
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"os"
@@ -946,6 +947,73 @@ func TestControlPlaneEventConversion(t *testing.T) {
 func TestControlPlaneErrors(t *testing.T) {
 	err := errors.New("base")
 	assert.ErrorIs(t, errors.Join(err, gerrors.ErrDataCenterRecordConflict), gerrors.ErrDataCenterRecordConflict)
+}
+
+func TestControlPlaneSecurity(t *testing.T) {
+	endpoint, clientTLS := startSecuredEtcd(t, defaultNamespace+"/")
+
+	withoutCertificate := clientTLS.Clone()
+	withoutCertificate.Certificates = nil
+
+	testCases := []struct {
+		name     string
+		username string
+		password string
+		tls      *tls.Config
+		err      string // expected error fragment, empty when the control plane connects
+	}{
+		{name: "username and password", username: "goakt", password: "s3cr3t", tls: clientTLS},
+		{name: "client certificate", tls: clientTLS},
+		{name: "wrong password", username: "goakt", password: "wrong", tls: clientTLS, err: "authentication failed"},
+		{name: "missing client certificate", username: "goakt", password: "s3cr3t", tls: withoutCertificate, err: "context deadline exceeded"},
+		{name: "system trust store", username: "goakt", password: "s3cr3t", err: "context deadline exceeded"},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			controlPlane, err := NewControlPlane(&Config{
+				Endpoints:   []string{endpoint},
+				TTL:         10 * time.Second,
+				TLS:         tc.tls,
+				DialTimeout: 3 * time.Second,
+				Timeout:     3 * time.Second,
+				Username:    tc.username,
+				Password:    tc.password,
+			})
+			if tc.err != "" {
+				require.ErrorContains(t, err, tc.err)
+				require.NotContains(t, err.Error(), "s3cr3t")
+				return
+			}
+
+			require.NoError(t, err)
+
+			watchCtx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			events, err := controlPlane.Watch(watchCtx)
+			require.NoError(t, err)
+
+			record := newRecord(nextID())
+			record.State = datacenter.DataCenterActive
+			_, version, err := controlPlane.Register(t.Context(), record)
+			require.NoError(t, err)
+
+			waitForEvent(t, events, func(event datacenter.ControlPlaneEvent) bool {
+				return event.Record.ID == record.ID
+			})
+
+			_, _, err = controlPlane.Heartbeat(t.Context(), record.ID, version)
+			require.NoError(t, err)
+
+			records, err := controlPlane.ListActive(t.Context())
+			require.NoError(t, err)
+			require.Len(t, records, 1)
+			require.Equal(t, record.ID, records[0].ID)
+			require.NoError(t, controlPlane.Deregister(t.Context(), record.ID))
+			require.NoError(t, controlPlane.Close())
+		})
+	}
 }
 
 func newTestControlPlane(t *testing.T) *ControlPlane {

@@ -113,10 +113,10 @@ Line counts, taken over the files that `git ls-files --cached --others --exclude
 | `stream` | Reactive streams on top of actors | 9,710 | 9,547 |
 | `internal/remoteclient` | Outbound remoting client | 6,639 | 8,178 |
 | `internal/cluster` | Cluster membership state, partitioning, registry stores | 3,667 | 7,933 |
-| `discovery/...` | Discovery providers: consul, dnssd, etcd, kubernetes, mdns, nats, selfmanaged, static | 3,472 | 4,306 |
+| `discovery/...` | Discovery providers: consul, dnssd, etcd, kubernetes, mdns, nats, selfmanaged, static | 3,509 | 4,546 |
 | `remote` | Public remoting configuration and serializers | 2,818 | 2,178 |
 | `crdt` | CRDT data types | 2,236 | 3,223 |
-| `datacenter/...` | Multi-datacenter configuration and control planes (etcd, NATS) | 1,709 | 3,356 |
+| `datacenter/...` | Multi-datacenter configuration and control planes (etcd, NATS) | 1,744 | 3,585 |
 | `log` | Logger interface and implementation | 1,584 | 2,147 |
 | `testkit` | Test helpers for actor code | 1,558 | 1,388 |
 | `client` | Standalone client | 1,165 | 2,424 |
@@ -124,7 +124,7 @@ Line counts, taken over the files that `git ls-files --cached --others --exclude
 | `breaker` | Circuit breaker | 792 | 1,074 |
 | `internal/internalpb` | Generated protobuf code | 15,690 | 0 |
 
-In total there are about 109,100 hand-written source lines (excluding `playground/`, `mocks/`, `benchmark/`, `vendor/` and generated code) and about 179,000 test lines (excluding `vendor/`). `actor` alone holds about 48% of the source and 59% of the tests. Becoming fluent in GoAkt mostly means becoming fluent in `actor`.
+In total there are about 109,200 hand-written source lines (excluding `playground/`, `mocks/`, `benchmark/`, `vendor/` and generated code) and about 179,500 test lines (excluding `vendor/`). `actor` alone holds about 48% of the source and 59% of the tests. Becoming fluent in GoAkt mostly means becoming fluent in `actor`.
 
 ### Dependency layers
 

@@ -44,14 +44,14 @@ Counted over the committed `_test.go` files outside `vendor/` and `playground/`:
 
 | Measure | Value |
 |---|---|
-| Test files | 335, in 53 packages |
-| Test lines | 179,027 |
-| Top-level `Test` functions | 3,139, three of them `TestMain` |
+| Test files | 337, in 53 packages |
+| Test lines | 179,496 |
+| Top-level `Test` functions | 3,141, three of them `TestMain` |
 | `Benchmark` functions | 114 |
 | `Fuzz` and `Example` functions | none |
-| Subtests (`t.Run` calls) | 4,162, in 210 files |
+| Subtests (`t.Run` calls) | 4,167, in 210 files |
 
-The `actor` package dominates: 104 test files, 105,537 lines and 1,388 top-level tests. Next come `internal/net` (33 files, 389 tests), `stream` (25 files, 324 tests), `internal/cluster` (13 files, 150 tests) and the `discovery` packages (21 files, 53 tests).
+The `actor` package dominates: 104 test files, 105,537 lines and 1,388 top-level tests. Next come `internal/net` (33 files, 389 tests), `stream` (25 files, 324 tests), `internal/cluster` (13 files, 150 tests) and the `discovery` packages (22 files, 55 tests).
 
 Nine hand-written packages have no test file: `extension`, `hash`, `internal/id`, `internal/locker`, `internal/pause`, `internal/quorum`, `internal/size`, `internal/timer` and `tls`. The generated packages (`mocks/...`, `internal/internalpb`, `test/data/testpb`) have none either.
 
@@ -65,11 +65,11 @@ A test sits next to the code it tests, `client.go` beside `client_test.go`. Beyo
 
 | File | Packages | What it holds |
 |---|---|---|
-| `mocks_test.go` | `actor`, `benchmark`, `datacenter/controlplane/nats`, `discovery/nats`, `internal/cluster`, `internal/net`, `internal/remoteclient`, `stream` | Hand-written actors, grains, fakes and shared helpers. `actor/mocks_test.go` alone is 4,992 lines with 169 types, 148 of them named `Mock...` (from `MockNoopActor` to `MockMessageProbe`) |
+| `mocks_test.go` | `actor`, `benchmark`, `datacenter/controlplane/etcd`, `datacenter/controlplane/nats`, `discovery/etcd`, `discovery/nats`, `internal/cluster`, `internal/net`, `internal/remoteclient`, `stream` | Hand-written actors, grains, fakes and shared helpers. `actor/mocks_test.go` alone is 4,992 lines with 169 types, 148 of them named `Mock...` (from `MockNoopActor` to `MockMessageProbe`) |
 | `helpers_test.go` | `actor`, `internal/cluster` | System and cluster builders, container starters, assertion helpers. `actor/helpers_test.go` is 3,649 lines |
 | `fixtures_test.go` | `datacenter`, `remote` | `MockControlPlane` in `datacenter/fixtures_test.go`, a hand-written control plane ([Chapter 22, §22.4](chap-22.md#224-the-controlplane-contract)); three context propagators in `remote/fixtures_test.go` ([Chapter 17, §17.1](chap-17.md#171-the-remote-package)), one of whose `Inject` always fails |
 
-A shared file has no implementation file to pair with. Forty-five test files in total have no matching source file: the eleven shared files above (not counting `benchmark/mocks_test.go`), the 22 files of the `benchmark` package, the `benchmark_test.go` files of `crdt`, `eventstream` and `internal/net`, five scenario files in `actor` (`actor/grain_engine_datacenter_test.go`, `actor/pid_datacenter_test.go` and the three `actor/reliable_delivery_*_test.go` files `relocation`, `cluster` and `remoting`), `log/log_test.go`, `stream/graph_internal_test.go`, `stream/junctions_test.go` and `testkit/leader_test.go`.
+A shared file has no implementation file to pair with. Forty-seven test files in total have no matching source file: the thirteen shared files above (not counting `benchmark/mocks_test.go`), the 22 files of the `benchmark` package, the `benchmark_test.go` files of `crdt`, `eventstream` and `internal/net`, five scenario files in `actor` (`actor/grain_engine_datacenter_test.go`, `actor/pid_datacenter_test.go` and the three `actor/reliable_delivery_*_test.go` files `relocation`, `cluster` and `remoting`), `log/log_test.go`, `stream/graph_internal_test.go`, `stream/junctions_test.go` and `testkit/leader_test.go`.
 
 ### Generated mocks
 
@@ -105,7 +105,7 @@ Interfaces outside `.mockery.yml` are faked by hand, for example `datacenter.Con
 | `client-auth-ca.pem`, `client-auth-ca.key` | A second CA, which signs the client certificate |
 | `client-auth.pem`, `client-auth.key` | The client certificate for mutual TLS |
 
-Tests load them through one helper, except one `internal/cluster` test that reads `auto.pem` directly. `Load` in `internal/tlstest/tlstest.go` takes the directory and returns a `tls.Info` whose server side presents `auto.pem`, requires and verifies a client certificate against `client-auth-ca.pem`, and advertises `h2` and `http/1.1`, and whose client side presents `client-auth.pem` and trusts `ca.cert`; both sides set TLS 1.3 as the minimum version. Tests in `actor`, `client`, `internal/cluster`, `internal/memberlist`, `discovery/nats` and `datacenter/controlplane/nats` call it with a relative path such as `../test/data/certs`. For how TLS is applied, see [Chapter 18, §18.3](chap-18.md#183-certificates-server-names-and-mutual-tls). No Go code reads `auto_no_ip_san.pem`. The `internal/net` tests do not use the fixtures: they generate a self-signed certificate in memory (`generateTestCert` in `internal/net/tcp_server_test.go`).
+Tests load them through one helper, except one `internal/cluster` test that reads `auto.pem` directly. `Load` in `internal/tlstest/tlstest.go` takes the directory and returns a `tls.Info` whose server side presents `auto.pem`, requires and verifies a client certificate against `client-auth-ca.pem`, and advertises `h2` and `http/1.1`, and whose client side presents `client-auth.pem` and trusts `ca.cert`; both sides set TLS 1.3 as the minimum version. Tests in `actor`, `client`, `internal/cluster`, `internal/memberlist`, and in the etcd and NATS packages of `discovery` and `datacenter/controlplane`, call it with a relative path such as `../test/data/certs`. For how TLS is applied, see [Chapter 18, §18.3](chap-18.md#183-certificates-server-names-and-mutual-tls). No Go code reads `auto_no_ip_san.pem`. The `internal/net` tests do not use the fixtures: they generate a self-signed certificate in memory (`generateTestCert` in `internal/net/tcp_server_test.go`).
 
 Because the client certificate is signed by a CA the client side does not trust, a single `tls.Config` cannot serve as both listener and dialer. The memberlist transport ([Chapter 19, §19.6](chap-19.md#196-the-tls-transport)) uses one configuration for both, so its tests and the cluster's TLS case set `InsecureSkipVerify` on the client config, as their comments explain (`newNode` in `internal/memberlist/transport_test.go`; `TestMultipleNodes` in `internal/cluster/cluster_test.go`).
 
@@ -153,13 +153,13 @@ Locally, `make unit-test SHARD=infra` runs one shard after the full compile phas
 
 | Library or helper | Use in the suite |
 |---|---|
-| testify `require` and `assert` | `require` in 263 of the 335 test files, `assert` in 197 |
+| testify `require` and `assert` | `require` in 266 of the 337 test files, `assert` in 197 |
 | testify `mock` | Through the generated mocks ([§27.2](#272-where-tests-and-fixtures-live)); imported directly in 20 `actor` test files and `client/client_test.go`, mostly for `mock.Anything` |
 | testify `suite` | Four files in `internal/validation`, for example `booleanTestSuite` in `internal/validation/boolean_test.go` |
 | `go.uber.org/goleak` | Two packages: `VerifyNone` in 8 of the 33 `internal/net` test files (91 calls), `VerifyTestMain` in `internal/future` |
 | Port allocator | `Get` in `internal/net/dynaport.go`, imported under the alias `dynaport` by 30 test files and by `testkit/multi_nodes.go` |
 | `internal/pause` | `pause.For`: 1,971 calls in 87 test files |
-| `require.Eventually` | 520 calls in 65 test files; `assert.Eventually` 8 calls in 4 |
+| `require.Eventually` | 522 calls in 67 test files; `assert.Eventually` 8 calls in 4 |
 | `github.com/nats-io/nats-server/v2` | An embedded NATS server for cluster discovery ([§27.5](#275-how-tests-build-actor-systems); [Chapter 19, §19.4](chap-19.md#194-the-eight-providers)) |
 | testcontainers-go, with its consul and etcd modules | Consul and etcd in Docker ([§27.5](#275-how-tests-build-actor-systems)) |
 
@@ -195,7 +195,7 @@ A deferred call runs when the test function returns, which is before the functio
 
 ### Contexts and cleanup
 
-`t.Context()` (362 uses in 21 files) is cancelled just before the cleanup functions run, so a cleanup that stops a system with it would pass a cancelled context. `startTestActorSystem` in `actor/helpers_test.go` starts its system with `t.Context()` but stops it in the cleanup with a fresh `context.WithTimeout(context.Background(), time.Second)`. `context.Background()` (2,055 uses) and `context.TODO()` (1,008 uses) remain the most common contexts in tests.
+`t.Context()` (376 uses in 25 files) is cancelled just before the cleanup functions run, so a cleanup that stops a system with it would pass a cancelled context. `startTestActorSystem` in `actor/helpers_test.go` starts its system with `t.Context()` but stops it in the cleanup with a fresh `context.WithTimeout(context.Background(), time.Second)`. `context.Background()` (2,055 uses) and `context.TODO()` (1,008 uses) remain the most common contexts in tests.
 
 `require` stops the test with `t.FailNow`, which must run on the test goroutine. `startNATsSystems` in `actor/helpers_test.go` starts nodes concurrently and, as its comment says, sends failures "through an error slice asserted on the test goroutine instead of a require call inside a goroutine".
 
@@ -231,7 +231,7 @@ Fourteen of the sixteen `startNATsSystems` calls start three nodes. `newReliable
 | NATS | An embedded server on a random loopback port. Each package defines its own `startNatsServer`, six copies in all; `MultiNodes.Start` has a seventh inline | `actor`, `client`, `internal/cluster`, `stream`, `discovery/nats`, `datacenter/controlplane/nats` ([Chapter 22, §22.5](chap-22.md#225-the-nats-jetstream-control-plane)) |
 | Self-managed | UDP broadcast on `127.0.0.1`, every 100 ms (`createSelfManagedProvider` in `actor/helpers_test.go`) | `discovery/selfmanaged`; a three-node case in `TestActorSystem` in `actor/actor_system_test.go` and `TestRelocationWithSelfManagedProvider` in `actor/relocator_test.go` |
 | Consul | A `hashicorp/consul:1.15` container | `discovery/consul`; `TestRelocationWithConsulProvider` in `actor/relocator_test.go` |
-| etcd | A three-node `gcr.io/etcd-development/etcd:v3.5.14` container, also used by the etcd control plane tests in `datacenter/controlplane/etcd` ([Chapter 22, §22.6](chap-22.md#226-the-etcd-control-plane)) | `discovery/etcd`; `TestRelocationWithEtcdProvider` in `actor/relocator_test.go` |
+| etcd | A three-node `gcr.io/etcd-development/etcd:v3.5.14` container, also used by the etcd control plane tests in `datacenter/controlplane/etcd` ([Chapter 22, §22.6](chap-22.md#226-the-etcd-control-plane)). The security tests of both packages start one more node with TLS and authentication (`startSecuredEtcd` in their `mocks_test.go`) | `discovery/etcd`; `TestRelocationWithEtcdProvider` in `actor/relocator_test.go` |
 | Kubernetes | The client-go fake clientset | `discovery/kubernetes` |
 | Static | Its own package tests, and the `benchmark` package | `discovery/static` |
 | DNS | Real DNS lookups of `google.com`, with the default lookup and with IPv6 only (`TestDiscovery` in `discovery/dnssd/discovery_test.go`) | `discovery/dnssd` |
@@ -241,7 +241,7 @@ Fourteen of the sixteen `startNATsSystems` calls start three nodes. `newReliable
 
 ### Containers
 
-Four test files start containers: `discovery/consul/discovery_test.go`, `discovery/etcd/discovery_test.go`, `datacenter/controlplane/etcd/control_plane_test.go` and `actor/helpers_test.go`. The `discovery` and `actor` helpers start one container per call and terminate it in `t.Cleanup`. The `actor` versions also return a readiness channel: Consul is ready when `/v1/status/leader` answers 200, etcd when a `Put` succeeds, both polled every 100 ms. `TestMain` in `datacenter/controlplane/etcd/control_plane_test.go` starts one etcd container for the whole package and terminates it after `m.Run`.
+Six test files start containers: `discovery/consul/discovery_test.go`, `discovery/etcd/discovery_test.go`, `discovery/etcd/mocks_test.go`, `datacenter/controlplane/etcd/control_plane_test.go`, `datacenter/controlplane/etcd/mocks_test.go` and `actor/helpers_test.go`. The `discovery` and `actor` helpers start one container per call and terminate it in `t.Cleanup`. The `actor` versions also return a readiness channel: Consul is ready when `/v1/status/leader` answers 200, etcd when a `Put` succeeds, both polled every 100 ms. `TestMain` in `datacenter/controlplane/etcd/control_plane_test.go` starts one etcd container for the whole package and terminates it after `m.Run`; its security test starts its own.
 
 The local runner ([Chapter 2, "How the full suite is split"](chap-02.md#how-the-full-suite-is-split)) gives every shard container the host's Docker socket, "because some tests start consul and etcd containers", maps `host.docker.internal` to the host gateway and sets `TESTCONTAINERS_HOST_OVERRIDE=host.docker.internal` (`scripts/unit-test.sh`). In CI the shards run directly on the `ubuntu-latest` runner, not in a container.
 
@@ -266,9 +266,9 @@ No shard passes `-coverpkg`, so a package's coverage comes only from its own tes
 | Rule | State of the suite |
 |---|---|
 | Focused tests covering positive and negative cases for every changed path | Not measurable from the code; the coverage targets of [§27.6](#276-coverage) are the enforced proxy |
-| Standard `testing` plus testify `require` and `assert`; cases as `t.Run` subtests | `require` in 263 and `assert` in 197 of the 335 test files, `t.Run` in 210; the four `suite` files in `internal/validation` are the only other framework |
-| Every test file pairs with its implementation file; the package's `mocks_test.go` is the one exception | Forty-five unpaired files ([§27.2](#272-where-tests-and-fixtures-live)), eight of them `mocks_test.go` |
-| Shared mocks, fixtures and helpers in the package's `mocks_test.go` | Eight packages have one (`actor`, `benchmark`, `datacenter/controlplane/nats`, `discovery/nats`, `internal/cluster`, `internal/net`, `internal/remoteclient`, `stream`). `actor` and `internal/cluster` also keep `helpers_test.go`; `datacenter` and `remote` keep `fixtures_test.go` |
+| Standard `testing` plus testify `require` and `assert`; cases as `t.Run` subtests | `require` in 266 and `assert` in 197 of the 337 test files, `t.Run` in 210; the four `suite` files in `internal/validation` are the only other framework |
+| Every test file pairs with its implementation file; the package's `mocks_test.go` is the one exception | Forty-seven unpaired files ([§27.2](#272-where-tests-and-fixtures-live)), ten of them `mocks_test.go` |
+| Shared mocks, fixtures and helpers in the package's `mocks_test.go` | Ten packages have one (`actor`, `benchmark`, `datacenter/controlplane/etcd`, `datacenter/controlplane/nats`, `discovery/etcd`, `discovery/nats`, `internal/cluster`, `internal/net`, `internal/remoteclient`, `stream`). `actor` and `internal/cluster` also keep `helpers_test.go`; `datacenter` and `remote` keep `fixtures_test.go` |
 | `require.Eventually` for asynchronous conditions; `pause.For`, not `time.Sleep`, for a fixed delay | 519 `require.Eventually` calls against 1,971 `pause.For` calls; no test file calls `time.Sleep` directly |
 | Ports from `Get` in `internal/net/dynaport.go` (imported as `dynaport`), not hard-coded numbers | 30 test files and `testkit/multi_nodes.go` import it as `dynaport`; the `internal/net`, `internal/remoteclient` and `internal/memberlist` tests also bind port 0 ([§27.4](#274-libraries-and-helpers)) |
 | No coverage regression; 85% on patch and project; `test`, `testkit`, `mocks` and `internal/internalpb` ignored | As configured in `codecov.yml`, which also ignores `goaktpb` |

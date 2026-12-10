@@ -24,6 +24,7 @@ package etcd
 
 import (
 	"context"
+	"crypto/tls"
 	"testing"
 	"time"
 
@@ -69,4 +70,44 @@ func TestConfigSanitize(t *testing.T) {
 	require.Equal(t, "/custom", config.Namespace)
 	require.Equal(t, 2*time.Second, config.DialTimeout)
 	require.Equal(t, 3*time.Second, config.Timeout)
+}
+
+func TestConfigSecurity(t *testing.T) {
+	testCases := []struct {
+		name   string
+		config Config
+		err    string // expected error, empty when the configuration is valid
+	}{
+		{name: "no setting with an http endpoint", config: Config{Endpoints: []string{"http://127.0.0.1:2379"}}},
+		{name: "username and password with an http endpoint", config: Config{Endpoints: []string{"http://127.0.0.1:2379"}, Username: "user", Password: "pass"}},
+		{name: "TLS with an https endpoint", config: Config{Endpoints: []string{"https://127.0.0.1:2379"}, TLS: &tls.Config{}}},
+		{name: "TLS with an endpoint without scheme", config: Config{Endpoints: []string{"127.0.0.1:2379"}, TLS: &tls.Config{}}},
+		{name: "TLS with an http endpoint", config: Config{Endpoints: []string{"http://127.0.0.1:2379"}, TLS: &tls.Config{}}, err: "the first endpoint must be an https endpoint to use TLS"},
+		{name: "TLS with an upper-case http endpoint", config: Config{Endpoints: []string{"HTTP://127.0.0.1:2379"}, TLS: &tls.Config{}}, err: "the first endpoint must be an https endpoint to use TLS"},
+		{name: "TLS with an http endpoint before an https one", config: Config{Endpoints: []string{"http://127.0.0.1:2379", "https://127.0.0.1:2380"}, TLS: &tls.Config{}}, err: "the first endpoint must be an https endpoint to use TLS"},
+		{name: "TLS with an http endpoint after an https one", config: Config{Endpoints: []string{"https://127.0.0.1:2379", "http://127.0.0.1:2380"}, TLS: &tls.Config{}}},
+		{name: "https endpoint", config: Config{Endpoints: []string{"https://127.0.0.1:2379"}}},
+		{name: "https endpoint after an http one", config: Config{Endpoints: []string{"http://127.0.0.1:2379", "https://127.0.0.1:2380"}}, err: "the first endpoint must be an https endpoint to use TLS"},
+		{name: "https endpoint after one without scheme", config: Config{Endpoints: []string{"127.0.0.1:2379", "https://127.0.0.1:2380"}}, err: "the first endpoint must be an https endpoint to use TLS"},
+		{name: "https endpoint before one without scheme", config: Config{Endpoints: []string{"https://127.0.0.1:2379", "127.0.0.1:2380"}}},
+		{name: "no endpoint", config: Config{TLS: &tls.Config{}}, err: "Endpoints must not be empty"},
+		{name: "username without password", config: Config{Endpoints: []string{"127.0.0.1:2379"}, Username: "user"}, err: "Username and Password must be set together"},
+		{name: "password without username", config: Config{Endpoints: []string{"127.0.0.1:2379"}, Password: "pass"}, err: "Username and Password must be set together"},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			config := tc.config
+			config.TTL = 5 * time.Second
+			config.Sanitize()
+
+			err := config.Validate()
+			if tc.err == "" {
+				require.NoError(t, err)
+				return
+			}
+
+			require.EqualError(t, err, tc.err)
+		})
+	}
 }
