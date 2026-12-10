@@ -198,7 +198,8 @@ Both shipped implementations follow the same scheme:
 | `TTL` | none | at least 1 s |
 | `DialTimeout` | 5 s | > 0 |
 | `Timeout` | 5 s | > 0 |
-| `TLS`, `Username`, `Password` | none | none |
+| `TLS` | none | the first endpoint must not make the connection plain text (`Config.dropsTLS`) |
+| `Username`, `Password` | none | set together |
 | `Context` | `context.Background()` | none |
 
 **Construction.** `NewControlPlane` sanitizes and validates, creates the client, and checks the first endpoint with `Status` within `DialTimeout`, closing the client on failure. KV, lease and watcher are wrapped in the namespace, normalised to end with a slash (`normalizeNamespace`). Every operation except `Watch` runs under its context bounded by `Config.Timeout` (`ControlPlane.withTimeout`); `Watch` uses its context as given.
@@ -463,6 +464,7 @@ If the cross-datacenter step returns any error, `remoteTellGrain` and `remoteAsk
 | NATS: a control plane connects with each kind of credential, over TLS with a private CA and with a client certificate, and fails with a wrong credential, an untrusted CA or a missing client certificate | `TestNewControlPlaneAuthentication` and `TestNewControlPlaneTLS` in `datacenter/controlplane/nats/control_plane_test.go` |
 | NATS: a second control plane reuses an existing bucket | `TestControlPlaneBucketAlreadyExists` in `datacenter/controlplane/nats/control_plane_test.go` |
 | etcd: `Register` and `ListActive` round-trip an active record; a wrong version is a conflict; an empty state is stored as `REGISTERED` | `TestControlPlaneRegisterAndListActive`, `TestControlPlaneRegisterConflict` and `TestControlPlaneRegisterDefaultsState` in `datacenter/controlplane/etcd/control_plane_test.go` |
+| etcd: a configuration rejects endpoints that would turn off the TLS it asks for, and a username or password set alone; a control plane works over TLS as a user limited to its namespace, identified by a password or by the client certificate | `TestConfigSecurity` in `datacenter/controlplane/etcd/config_test.go`; `TestControlPlaneSecurity` in `datacenter/controlplane/etcd/control_plane_test.go` |
 | etcd: `Heartbeat` refuses a record without a lease and reports conflicts and missing records; `SetState` reports conflicts and missing records | `TestControlPlaneHeartbeat` and `TestControlPlaneSetState` in `datacenter/controlplane/etcd/control_plane_test.go` |
 | etcd: `ListActive` returns only active records; the watch reports upserts and deletes; a delete without a previous value carries the ID from the key | `TestControlPlaneListActiveSkipsInactive`, `TestControlPlaneWatch` and `TestControlPlaneEventConversion` in `datacenter/controlplane/etcd/control_plane_test.go` |
 

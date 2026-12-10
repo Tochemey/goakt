@@ -25,13 +25,18 @@ package etcd
 import (
 	"context"
 	"crypto/tls"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/tochemey/goakt/v4/internal/validation"
 )
 
-const defaultNamespace = "/goakt/datacenters"
+const (
+	defaultNamespace = "/goakt/datacenters"
+	httpScheme       = "http://"  // scheme of an endpoint reached in plain text
+	httpsScheme      = "https://" // scheme of an endpoint reached over TLS
+)
 
 // Config holds configuration for the etcd control plane provider.
 type Config struct {
@@ -44,15 +49,17 @@ type Config struct {
 	Namespace string
 	// TTL is the time-to-live for liveness leases.
 	TTL time.Duration
-	// TLS configures client TLS (optional).
+	// TLS configures client TLS (optional). Set RootCAs to trust a private CA and Certificates
+	// to present a client certificate. The first endpoint must then be an https one or have
+	// no scheme, because the etcd client applies its transport to every endpoint.
 	TLS *tls.Config
 	// DialTimeout sets the timeout for establishing etcd connections.
 	DialTimeout time.Duration
 	// Timeout sets the timeout for etcd operations.
 	Timeout time.Duration
-	// Username sets the etcd authentication user (optional).
+	// Username sets the etcd authentication user (optional). Set it together with Password.
 	Username string
-	// Password sets the etcd authentication password (optional).
+	// Password sets the etcd authentication password (optional). Set it together with Username.
 	Password string //nolint:gosec // internal config struct, never serialized
 }
 
@@ -65,6 +72,8 @@ func (c *Config) Validate() error {
 		AddAssertion(c.TTL >= time.Second, "TTL must be at least 1s").
 		AddAssertion(c.DialTimeout > 0, "DialTimeout must be greater than 0").
 		AddAssertion(c.Timeout > 0, "Timeout must be greater than 0").
+		AddAssertion((c.Username == "") == (c.Password == ""), "Username and Password must be set together").
+		AddAssertion(!c.dropsTLS(), "the first endpoint must be an https endpoint to use TLS").
 		Validate()
 }
 
@@ -84,4 +93,30 @@ func (c *Config) Sanitize() {
 	if c.Timeout == 0 {
 		c.Timeout = 5 * time.Second
 	}
+}
+
+// dropsTLS reports whether the etcd client would connect in plain text although TLS or an https
+// endpoint is set. The client takes the transport of all its connections from the first endpoint:
+// TLS for https, plain text for http, and for any other endpoint TLS only when TLS is set.
+func (c *Config) dropsTLS() bool {
+	if len(c.Endpoints) == 0 {
+		return false
+	}
+
+	first := c.Endpoints[0]
+	if isHTTPS(first) || (c.TLS != nil && !hasScheme(first, httpScheme)) {
+		return false
+	}
+
+	return c.TLS != nil || slices.ContainsFunc(c.Endpoints, isHTTPS)
+}
+
+// isHTTPS reports whether endpoint has the https scheme.
+func isHTTPS(endpoint string) bool {
+	return hasScheme(endpoint, httpsScheme)
+}
+
+// hasScheme reports whether endpoint starts with scheme, in any case.
+func hasScheme(endpoint, scheme string) bool {
+	return strings.HasPrefix(strings.ToLower(endpoint), scheme)
 }

@@ -23,6 +23,7 @@
 package etcd
 
 import (
+	"crypto/tls"
 	"testing"
 	"time"
 
@@ -480,6 +481,79 @@ func TestDiscoverPeers(t *testing.T) {
 
 		require.NoError(t, client1.Close())
 		require.NoError(t, client2.Close())
+	})
+}
+
+func TestDiscoverySecurity(t *testing.T) {
+	endpoint, clientTLS := startSecuredEtcd(t, "AccountsSystem/")
+
+	withoutCertificate := clientTLS.Clone()
+	withoutCertificate.Certificates = nil
+
+	newConfig := func(port int) *Config {
+		return &Config{
+			Context:         t.Context(),
+			Endpoints:       []string{endpoint},
+			ActorSystemName: "AccountsSystem",
+			Host:            "127.0.0.1",
+			DiscoveryPort:   port,
+			TTL:             60,
+			TLS:             clientTLS,
+			DialTimeout:     3 * time.Second,
+			Timeout:         3 * time.Second,
+		}
+	}
+
+	testCases := []struct {
+		name     string
+		username string
+		password string
+		tls      *tls.Config
+		err      string // expected error fragment
+	}{
+		{name: "wrong password", username: "goakt", password: "wrong", tls: clientTLS, err: "authentication failed"},
+		{name: "missing client certificate", username: "goakt", password: "s3cr3t", tls: withoutCertificate, err: "context deadline exceeded"},
+		{name: "system trust store", username: "goakt", password: "s3cr3t", err: "context deadline exceeded"},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			config := newConfig(dynaport.Get(1)[0])
+			config.Username, config.Password, config.TLS = tc.username, tc.password, tc.tls
+
+			err := NewDiscovery(config).Initialize()
+			require.ErrorContains(t, err, tc.err)
+			require.NotContains(t, err.Error(), "s3cr3t")
+		})
+	}
+
+	t.Run("three nodes discover each other", func(t *testing.T) {
+		ports := dynaport.Get(3)
+		providers := make([]*Discovery, 0, len(ports))
+
+		for i, port := range ports {
+			config := newConfig(port)
+
+			// the last node has no password: etcd identifies it by its client certificate
+			if i < len(ports)-1 {
+				config.Username, config.Password = "goakt", "s3cr3t"
+			}
+
+			provider := NewDiscovery(config)
+			require.NoError(t, provider.Initialize())
+			require.NoError(t, provider.Register())
+			providers = append(providers, provider)
+		}
+
+		for i, provider := range providers {
+			peers, err := provider.DiscoverPeers()
+			require.NoError(t, err)
+			require.ElementsMatch(t, []string{providers[(i+1)%3].key, providers[(i+2)%3].key}, peers)
+		}
+
+		for _, provider := range providers {
+			require.NoError(t, provider.Close())
+		}
 	})
 }
 

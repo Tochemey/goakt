@@ -280,7 +280,8 @@ entry expires after `TTL`. `DiscoverPeers` lists the keys under the system's pre
 - **DialTimeout**: Required. The limit for connecting to etcd.
 - **Timeout**: Required. The limit for each etcd request.
 - **Context**: Optional. Must outlive the provider: cancelling it stops the keep-alive and removes the node from etcd. Defaults to a background context.
-- **TLS**, **Username**, **Password**: Optional. Client TLS and authentication.
+- **TLS**: Optional. Client TLS. Set `RootCAs` to trust a private CA and `Certificates` to present a client certificate. Use `https://` for every endpoint. The etcd client takes TLS or plain text for all its connections from the first endpoint, so a configuration that sets `TLS` or has an `https://` endpoint is rejected when its first endpoint would make them plain text.
+- **Username** and **Password**: Optional. User and password authentication. Set both, and pair them with TLS because the password is sent to the server.
 
 ```go etcd
 import (
@@ -300,6 +301,49 @@ config := &etcd.Config{
 }
 provider := etcd.NewDiscovery(config)
 ```
+
+To connect to a server that uses a private CA and requires a user:
+
+```go etcd with TLS and authentication
+import (
+    "crypto/tls"
+    "crypto/x509"
+    "log"
+    "os"
+    "time"
+
+    "github.com/tochemey/goakt/v4/discovery/etcd"
+)
+
+caPEM, err := os.ReadFile("/etc/etcd/ca.pem")
+if err != nil {
+    log.Fatal(err)
+}
+
+rootCAs := x509.NewCertPool()
+if !rootCAs.AppendCertsFromPEM(caPEM) {
+    log.Fatal("no certificate found in /etc/etcd/ca.pem")
+}
+
+config := &etcd.Config{
+    Endpoints:       []string{"https://etcd.example.com:2379"},
+    ActorSystemName: "my-app",
+    Host:            "10.0.0.1",
+    DiscoveryPort:   4042,
+    TTL:             10,
+    DialTimeout:     5 * time.Second,
+    Timeout:         5 * time.Second,
+    TLS:             &tls.Config{RootCAs: rootCAs, MinVersion: tls.VersionTLS12},
+    Username:        "goakt",
+    Password:        os.Getenv("ETCD_PASSWORD"),
+}
+provider := etcd.NewDiscovery(config)
+```
+
+<Warning>
+  Do not run an unauthenticated etcd server in production: anyone who can connect to it can register peer addresses.
+  The etcd user needs read and write permission on the keys under `<ActorSystemName>/` only.
+</Warning>
 
 ### Self-managed (zero config)
 

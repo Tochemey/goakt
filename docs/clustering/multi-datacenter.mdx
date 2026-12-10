@@ -130,6 +130,48 @@ etcdCfg.Sanitize()
 cp, err := etcd.NewControlPlane(etcdCfg)
 ```
 
+The connection can be encrypted and authenticated with these fields:
+
+- **TLS**: Optional. Client TLS. Set `RootCAs` to trust a private CA and `Certificates` to present a client certificate. Use `https://` for every endpoint. The etcd client takes TLS or plain text for all its connections from the first endpoint, so a configuration that sets `TLS` or has an `https://` endpoint is rejected when its first endpoint would make them plain text.
+- **Username** and **Password**: Optional. User and password authentication. Set both, and pair them with TLS because the password is sent to the server.
+
+```go etcd with TLS and authentication
+import (
+    "crypto/tls"
+    "crypto/x509"
+    "log"
+    "os"
+    "time"
+
+    "github.com/tochemey/goakt/v4/datacenter/controlplane/etcd"
+)
+
+caPEM, err := os.ReadFile("/etc/etcd/ca.pem")
+if err != nil {
+    log.Fatal(err)
+}
+
+rootCAs := x509.NewCertPool()
+if !rootCAs.AppendCertsFromPEM(caPEM) {
+    log.Fatal("no certificate found in /etc/etcd/ca.pem")
+}
+
+etcdCfg := &etcd.Config{
+    Endpoints: []string{"https://etcd.example.com:2379"},
+    TTL:       30 * time.Second,
+    TLS:       &tls.Config{RootCAs: rootCAs, MinVersion: tls.VersionTLS12},
+    Username:  "goakt",
+    Password:  os.Getenv("ETCD_PASSWORD"),
+}
+cp, err := etcd.NewControlPlane(etcdCfg)
+```
+
+<Warning>
+  Do not run an unauthenticated etcd server in production: anyone who can connect to it can read,
+  overwrite and delete the datacenter records.
+  The etcd user needs read and write permission on the keys under `<Namespace>/` only.
+</Warning>
+
 ## Configuration
 
 Multi-DC requires cluster mode. Configure the datacenter via `WithDataCenter` on the cluster config:
