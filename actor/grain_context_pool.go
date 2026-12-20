@@ -52,6 +52,19 @@ var grainContextPool = newGrainContextPool()
 // separate pool.
 var grainContextShardCounter atomic.Uint32
 
+// grainErrorChannels recycles the acknowledgment channels of grain tells:
+// buffered capacity-1 error channels. Every Tell that waits for its
+// acknowledgment attaches one to its context and returns it after the ack.
+var grainErrorChannels channelPool[error]
+
+// grainReplyChannels recycles the reply channels of grain asks: buffered
+// capacity-1 any channels. Every Ask attaches one to its context and returns
+// it once the reply has been received, which keeps a steady-state AskGrain
+// free of the 128 bytes and two allocations a fresh make(chan any, 1) costs.
+// It is kept apart from the actor asks' pool (see askReplyChannels), so a
+// channel never crosses from one kind of ask to the other.
+var grainReplyChannels channelPool[any]
+
 // grainPoolCell is one slot of a grainContextShard ring. seq is the
 // sequence number that tells an arriving cursor whether the cell is empty
 // or full; gctx is the pooled object and is valid only while seq marks the
@@ -200,192 +213,31 @@ func nextGrainContextShard() uint32 {
 	return grainContextShardCounter.Add(1) & grainContextPool.mask
 }
 
-// grainErrorChannelPool is the ack instantiation of the sharded channel
-// ring: buffered capacity-1 error channels for the grain Tell path. Every
-// Tell attaches one to its context and returns it after the ack; borrowing
-// both from the process-wide errorCh pool put two global channel-lock
-// crossings on every message, which profiling showed as the dominant
-// remaining cost once contexts were sharded. Channels do not carry a home
-// shard of their own: callers index the pool with the context's poolShard,
-// so get and put stay on the same ring.
-var grainErrorChannelPool = newChannelPool[error]()
-
-// grainReplyChannelPool is the reply instantiation of the same ring:
-// buffered capacity-1 any channels for the grain Ask path. Every Ask
-// attaches one to its context and returns it once the reply has been
-// received, which keeps a steady-state AskGrain free of the 128 bytes and
-// two allocations a fresh make(chan any, 1) costs. It is indexed with the
-// context's poolShard exactly like the ack pool.
-var grainReplyChannelPool = newChannelPool[any]()
-
-// channelCell is one slot of a channelShard ring. seq is the
-// sequence number that tells an arriving cursor whether the cell is empty
-// or full; ch is the pooled channel and is valid only while seq marks the
-// cell full. ch is written before the seq store that publishes it and read
-// after the seq load that observes it, so the plain field is ordered by the
-// atomic.
-type channelCell[T any] struct {
-	seq atomic.Uint64
-	ch  chan T
+// getGrainErrorChannel returns a buffered capacity-1 error channel. Used by
+// the grain Tell path to carry the processed acknowledgment.
+func getGrainErrorChannel() chan error {
+	return grainErrorChannels.get()
 }
 
-// channelShard is a bounded multi-producer multi-consumer ring of
-// spare channels, using the same Vyukov geometry as grainContextShard. T is
-// the channel element type: error for the Tell acks, any for the Ask
-// replies.
-type channelShard[T any] struct {
-	// enqueuePos is the position of the next put; cells[enqueuePos&mask]
-	// is where the next spare channel is stored.
-	enqueuePos atomic.Uint64
-	_          CacheLinePadding
-
-	// dequeuePos is the position of the next get. Padded away from
-	// enqueuePos so getters and putters do not false-share a line.
-	dequeuePos atomic.Uint64
-	_          CacheLinePadding
-
-	// cells is the ring storage. Length is a power of two.
-	cells [contextShardCapacity]channelCell[T]
+// putGrainErrorChannel drains ch and returns it to the pool. Callers must not
+// return a channel a late ack could still reach: the TellGrain timeout paths
+// abandon their channel to the GC.
+func putGrainErrorChannel(ch chan error) {
+	grainErrorChannels.put(ch)
 }
 
-// channelPoolShards aggregates the shards with the bitmask used to
-// fold arbitrary shard hints into range. One instantiation serves the Tell
-// acks and another the Ask replies; the two are independent structures.
-type channelPoolShards[T any] struct {
-	// shards holds contextShardCount independent rings.
-	shards []channelShard[T]
-	// mask is len(shards)-1, applied to every incoming shard index.
-	mask uint32
+// getGrainReplyChannel returns a buffered capacity-1 reply channel. Used by
+// the grain Ask path to carry the reply, successes and handler failures
+// alike.
+func getGrainReplyChannel() chan any {
+	return grainReplyChannels.get()
 }
 
-// newChannelPool constructs a sharded channel pool with every cell
-// marked empty. No channels are pre-allocated: shards fill naturally as
-// requests recycle, and a cold get is a plain make.
-func newChannelPool[T any]() *channelPoolShards[T] {
-	pool := &channelPoolShards[T]{
-		shards: make([]channelShard[T], contextShardCount),
-		mask:   contextShardCount - 1,
-	}
-
-	for s := range pool.shards {
-		cells := &pool.shards[s].cells
-		for i := range cells {
-			cells[i].seq.Store(uint64(i))
-		}
-	}
-
-	return pool
-}
-
-// get returns a buffered capacity-1 channel from the shard identified by
-// shard, allocating a fresh one when that shard is empty or contended.
-func (x *channelPoolShards[T]) get(shard uint32) chan T {
-	if ch := x.shards[shard&x.mask].pop(); ch != nil {
-		return ch
-	}
-	return make(chan T, 1)
-}
-
-// put drains ch and returns it to the shard identified by shard. Callers
-// must pass the same shard the channel was fetched with (the owning
-// context's poolShard) and must not return a channel a late send could
-// still reach: timeout paths abandon their channel to the GC exactly like
-// the process-wide errorCh pool.
-func (x *channelPoolShards[T]) put(shard uint32, ch chan T) {
-	drainChannel(ch)
-	x.shards[shard&x.mask].push(ch)
-}
-
-// pop removes and returns one channel, or nil when the shard is empty or
-// the spin budget is exhausted under contention. Safe for concurrent
-// callers.
-func (x *channelShard[T]) pop() chan T {
-	pos := x.dequeuePos.Load()
-
-	for range poolSpinLimit {
-		cell := &x.cells[pos&(contextShardCapacity-1)]
-		seq := cell.seq.Load()
-		diff := int64(seq) - int64(pos+1)
-
-		switch {
-		case diff == 0:
-			if x.dequeuePos.CompareAndSwap(pos, pos+1) {
-				ch := cell.ch
-				cell.ch = nil
-				cell.seq.Store(pos + contextShardCapacity)
-				return ch
-			}
-
-			pos = x.dequeuePos.Load()
-		case diff < 0:
-			return nil
-		default:
-			pos = x.dequeuePos.Load()
-		}
-	}
-
-	return nil
-}
-
-// push stores ch into the ring, silently dropping it when the ring is full
-// or the spin budget is exhausted under contention. Safe for concurrent
-// callers.
-func (x *channelShard[T]) push(ch chan T) {
-	pos := x.enqueuePos.Load()
-
-	for range poolSpinLimit {
-		cell := &x.cells[pos&(contextShardCapacity-1)]
-		seq := cell.seq.Load()
-		diff := int64(seq) - int64(pos)
-
-		switch {
-		case diff == 0:
-			if x.enqueuePos.CompareAndSwap(pos, pos+1) {
-				cell.ch = ch
-				cell.seq.Store(pos + 1)
-				return
-			}
-
-			pos = x.enqueuePos.Load()
-		case diff < 0:
-			return
-		default:
-			pos = x.enqueuePos.Load()
-		}
-	}
-}
-
-// getGrainErrorChannel returns a buffered capacity-1 error channel from the
-// shard identified by shard, allocating a fresh one on empty/contended.
-// Used by the grain Tell path to carry the processed acknowledgment.
-func getGrainErrorChannel(shard uint32) chan error {
-	return grainErrorChannelPool.get(shard)
-}
-
-// putGrainErrorChannel drains ch and returns it to the shard identified by
-// shard. Callers must pass the same shard the channel was fetched with (the
-// owning context's poolShard) and must not return a channel a late ack
-// could still reach: the TellGrain timeout paths abandon their channel to
-// the GC.
-func putGrainErrorChannel(shard uint32, ch chan error) {
-	grainErrorChannelPool.put(shard, ch)
-}
-
-// getGrainReplyChannel returns a buffered capacity-1 reply channel from the
-// shard identified by shard, allocating a fresh one on empty/contended.
-// Used by the grain Ask path to carry the reply, successes and handler
-// failures alike.
-func getGrainReplyChannel(shard uint32) chan any {
-	return grainReplyChannelPool.get(shard)
-}
-
-// putGrainReplyChannel drains ch and returns it to the shard identified by
-// shard. Callers must pass the same shard the channel was fetched with (the
-// owning context's poolShard) and must not return a channel a late reply
-// could still reach: the AskGrain timeout paths abandon their channel to
-// the GC.
-func putGrainReplyChannel(shard uint32, ch chan any) {
-	grainReplyChannelPool.put(shard, ch)
+// putGrainReplyChannel drains ch and returns it to the pool. Callers must not
+// return a channel a late reply could still reach: the AskGrain timeout paths
+// abandon their channel to the GC.
+func putGrainReplyChannel(ch chan any) {
+	grainReplyChannels.put(ch)
 }
 
 // getGrainContext retrieves a GrainContext from the pool shard identified

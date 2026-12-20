@@ -1085,6 +1085,7 @@ func (pid *grainPID) deliverTimerTick(entry *grainTimerEntry) {
 	grainContext.build(context.Background(), pid, pid.actorSystem, pid.getIdentity(), entry.tick, grainTell)
 
 	if err := pid.enqueueMessage(grainContext); err != nil {
+		grainContext.returnAckChannel()
 		releaseGrainContext(grainContext)
 		if pid.getLogger().Enabled(log.WarningLevel) {
 			pid.getLogger().Warnf("grain=%s dropping tick of timer=%s: %v", pid.getIdentity().String(), entry.reference, err)
@@ -1102,12 +1103,15 @@ func (pid *grainPID) deliverTimerTick(entry *grainTimerEntry) {
 // cancelled, or that arrives while the grain deactivates, is dropped: grain
 // timers are activation-scoped and must never outlive their activation. A tick
 // counts as passivation activity only when its timer was registered with
-// WithTimerKeepAlive. now is the turn's shared activity timestamp.
+// WithTimerKeepAlive. now is the turn's shared activity timestamp. Nobody
+// waits on a tick's acknowledgment channel, so every path returns it to the
+// pool.
 func (pid *grainPID) handleTimerTick(grainContext *GrainContext, now time.Time) {
 	tick := grainContext.Message().(*grainTimerTick)
 	entry := tick.entry
 
 	if !pid.isActive() || entry.cancelled.Load() {
+		grainContext.returnAckChannel()
 		return
 	}
 
@@ -1118,6 +1122,7 @@ func (pid *grainPID) handleTimerTick(grainContext *GrainContext, now time.Time) 
 
 	pid.runTimerTick(grainContext, entry.message)
 	pid.reportTimerTickFailure(grainContext, entry)
+	grainContext.returnAckChannel()
 }
 
 // runTimerTick invokes OnReceive with the timer's message in place of the tick

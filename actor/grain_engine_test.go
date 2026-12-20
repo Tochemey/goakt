@@ -1972,93 +1972,219 @@ func TestAskGrain(t *testing.T) {
 	})
 }
 
+// TestAskGrain_ReplyChannelPooling verifies the rule a grain ask's reply
+// channel is pooled under: an ask that got its reply returns the channel, so
+// a later ask is handed one that was used before, and an ask that timed out
+// abandons its channel, so the late reply reaches no later ask.
+//
+// The grain records the reply channel of every ask it handles. The pool is
+// per processor and may drop a channel at any time, so reuse is looked for
+// over a run of asks and not from one ask to the next.
 func TestAskGrain_ReplyChannelPooling(t *testing.T) {
-	t.Run("a reply returns the channel to the grain shard", func(t *testing.T) {
-		ctx := context.Background()
-		sys, err := NewActorSystem("ask-grain-reply-pooled", WithLogger(log.DiscardLogger))
-		require.NoError(t, err)
-		require.NoError(t, sys.Start(ctx))
-		t.Cleanup(func() { _ = sys.Stop(ctx) })
+	const asks = 50
 
-		grain := &MockScriptedGrain{receive: func(gctx *GrainContext) {
-			gctx.Response(new(testpb.Reply))
-		}}
+	ctx := context.Background()
+	sys, err := NewActorSystem("ask-grain-reply-pooling", WithLogger(log.DiscardLogger))
+	require.NoError(t, err)
+	require.NoError(t, sys.Start(ctx))
+	t.Cleanup(func() { _ = sys.Stop(ctx) })
 
-		identity, err := sys.GrainIdentity(ctx, "reply-pooled", func(context.Context) (Grain, error) {
-			return grain, nil
-		})
-		require.NoError(t, err)
+	var (
+		mu       sync.Mutex
+		recorded []chan any
+	)
 
-		// A first ask activates the grain, which is what assigns its home shard.
-		_, err = sys.AskGrain(ctx, identity, new(testpb.TestReply), time.Second)
-		require.NoError(t, err)
+	channels := func() []chan any {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]chan any(nil), recorded...)
+	}
 
-		pid, ok := sys.(*actorSystem).grains.Get(identity.String())
-		require.True(t, ok)
+	started := make(chan struct{})
+	release := make(chan struct{})
 
-		shard := pid.ctxShard
-		drainGrainChannelShard(grainReplyChannelPool, shard)
+	grain := &MockScriptedGrain{receive: func(gctx *GrainContext) {
+		mu.Lock()
+		recorded = append(recorded, gctx.response)
+		mu.Unlock()
 
+		if _, slow := gctx.Message().(*testpb.TestTimeout); slow {
+			close(started)
+			<-release
+		}
+
+		gctx.Response(new(testpb.Reply))
+	}}
+
+	identity, err := sys.GrainIdentity(ctx, "reply-pooling", func(context.Context) (Grain, error) {
+		return grain, nil
+	})
+	require.NoError(t, err)
+
+	for range asks {
 		resp, err := sys.AskGrain(ctx, identity, new(testpb.TestReply), time.Second)
 		require.NoError(t, err)
 		require.IsType(t, &testpb.Reply{}, resp)
+	}
 
-		pooled := grainReplyChannelPool.shards[shard&grainReplyChannelPool.mask].pop()
-		require.NotNil(t, pooled, "a completed ask must return its reply channel to the grain shard")
-	})
+	distinct := make(map[chan any]struct{})
+	for _, ch := range channels() {
+		distinct[ch] = struct{}{}
+	}
 
-	t.Run("a timed out ask abandons the channel", func(t *testing.T) {
-		ctx := context.Background()
-		sys, err := NewActorSystem("ask-grain-reply-abandoned", WithLogger(log.DiscardLogger))
+	require.Less(t, len(distinct), asks, "an ask that got its reply must return its channel for a later ask")
+
+	resp, err := sys.AskGrain(ctx, identity, new(testpb.TestTimeout), 50*time.Millisecond)
+	require.ErrorIs(t, err, gerrors.ErrRequestTimeout)
+	require.Nil(t, resp)
+
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("grain never started the timed-out ask")
+	}
+
+	// the grain now answers the ask that gave up: the late reply
+	abandoned := channels()[asks]
+	close(release)
+
+	for range asks {
+		resp, err := sys.AskGrain(ctx, identity, new(testpb.TestReply), time.Second)
 		require.NoError(t, err)
-		require.NoError(t, sys.Start(ctx))
-		t.Cleanup(func() { _ = sys.Stop(ctx) })
+		require.IsType(t, &testpb.Reply{}, resp)
+	}
 
-		started := make(chan struct{})
-		release := make(chan struct{})
-		// Registered after the shutdown cleanup so it runs first: the blocked
-		// handler must be released before the system stops.
-		t.Cleanup(func() { close(release) })
+	for _, ch := range channels()[asks+1:] {
+		require.NotEqual(t, abandoned, ch, "a timed out ask must abandon its reply channel, a late reply could still reach it")
+	}
+}
 
-		grain := &MockScriptedGrain{receive: func(gctx *GrainContext) {
-			switch gctx.Message().(type) {
-			case *testpb.TestTimeout:
-				close(started)
-				<-release
-				gctx.Response(new(testpb.Reply))
-			default:
-				gctx.Response(new(testpb.Reply))
-			}
-		}}
+// TestTellGrain_AckChannelPooling verifies the same rule for the
+// acknowledgment channel of a grain tell: a tell that got its acknowledgment
+// returns the channel, and one that timed out abandons it.
+func TestTellGrain_AckChannelPooling(t *testing.T) {
+	const tells = 50
 
-		identity, err := sys.GrainIdentity(ctx, "reply-abandoned", func(context.Context) (Grain, error) {
-			return grain, nil
-		})
-		require.NoError(t, err)
+	ctx := context.Background()
+	sys, err := NewActorSystem("tell-grain-ack-pooling", WithLogger(log.DiscardLogger))
+	require.NoError(t, err)
+	require.NoError(t, sys.Start(ctx))
+	t.Cleanup(func() { _ = sys.Stop(ctx) })
 
-		// A first ask activates the grain, which is what assigns its home shard.
-		_, err = sys.AskGrain(ctx, identity, new(testpb.TestReply), time.Second)
-		require.NoError(t, err)
+	var (
+		mu       sync.Mutex
+		recorded []chan error
+	)
 
-		pid, ok := sys.(*actorSystem).grains.Get(identity.String())
-		require.True(t, ok)
+	channels := func() []chan error {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]chan error(nil), recorded...)
+	}
 
-		shard := pid.ctxShard
-		drainGrainChannelShard(grainReplyChannelPool, shard)
+	started := make(chan struct{})
+	release := make(chan struct{})
 
-		resp, err := sys.AskGrain(ctx, identity, new(testpb.TestTimeout), 50*time.Millisecond)
-		require.ErrorIs(t, err, gerrors.ErrRequestTimeout)
-		require.Nil(t, resp)
+	grain := &MockScriptedGrain{receive: func(gctx *GrainContext) {
+		mu.Lock()
+		recorded = append(recorded, gctx.err)
+		mu.Unlock()
 
-		select {
-		case <-started:
-		case <-time.After(time.Second):
-			t.Fatal("grain never started the timed-out ask")
+		if _, slow := gctx.Message().(*testpb.TestTimeout); slow {
+			close(started)
+			<-release
 		}
 
-		pooled := grainReplyChannelPool.shards[shard&grainReplyChannelPool.mask].pop()
-		require.Nil(t, pooled, "a timed out ask must abandon its reply channel, a late reply could still reach it")
+		gctx.NoErr()
+	}}
+
+	identity, err := sys.GrainIdentity(ctx, "ack-pooling", func(context.Context) (Grain, error) {
+		return grain, nil
 	})
+	require.NoError(t, err)
+
+	for range tells {
+		require.NoError(t, sys.TellGrain(ctx, identity, new(testpb.TestSend)))
+	}
+
+	distinct := make(map[chan error]struct{})
+	for _, ch := range channels() {
+		require.NotNil(t, ch, "a tell that waits for its acknowledgment carries a channel")
+		distinct[ch] = struct{}{}
+	}
+
+	require.Less(t, len(distinct), tells, "a tell that got its acknowledgment must return its channel for a later tell")
+
+	impl := sys.(*actorSystem)
+	pid, ok := impl.grains.Get(identity.String())
+	require.True(t, ok)
+
+	err = impl.localTellGrain(ctx, pid, identity, new(testpb.TestTimeout), 50*time.Millisecond)
+	require.ErrorIs(t, err, gerrors.ErrRequestTimeout)
+
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("grain never started the timed-out tell")
+	}
+
+	// the grain now acknowledges the tell that gave up: the late acknowledgment
+	abandoned := channels()[tells]
+	close(release)
+
+	for range tells {
+		require.NoError(t, sys.TellGrain(ctx, identity, new(testpb.TestSend)))
+	}
+
+	for _, ch := range channels()[tells+1:] {
+		require.NotEqual(t, abandoned, ch, "a timed out tell must abandon its acknowledgment channel")
+	}
+}
+
+// TestTellGrain_LateFailureDoesNotReachAnotherTell verifies that a handler
+// which reports success and then a failure does not acknowledge a later Tell.
+// The first Tell returned its acknowledgment channel to the pool when it got
+// the success, so a failure sent on that channel afterwards would be read by
+// the Tell that is handed the channel next, before its own message is handled.
+func TestTellGrain_LateFailureDoesNotReachAnotherTell(t *testing.T) {
+	const tells = 50
+
+	ctx := context.Background()
+	sys, err := NewActorSystem("tell-grain-late-failure", WithLogger(log.DiscardLogger))
+	require.NoError(t, err)
+	require.NoError(t, sys.Start(ctx))
+	t.Cleanup(func() { _ = sys.Stop(ctx) })
+
+	returned := make(chan struct{})
+	reported := make(chan struct{})
+
+	grain := &MockScriptedGrain{receive: func(gctx *GrainContext) {
+		gctx.NoErr()
+
+		if _, late := gctx.Message().(*testpb.TestTimeout); late {
+			<-returned
+			gctx.Err(errors.New("late failure"))
+			close(reported)
+		}
+	}}
+
+	identity, err := sys.GrainIdentity(ctx, "late-failure", func(context.Context) (Grain, error) {
+		return grain, nil
+	})
+	require.NoError(t, err)
+
+	require.NoError(t, sys.TellGrain(ctx, identity, new(testpb.TestTimeout)))
+	close(returned)
+
+	select {
+	case <-reported:
+	case <-time.After(time.Second):
+		t.Fatal("grain never reported the late failure")
+	}
+
+	for range tells {
+		require.NoError(t, sys.TellGrain(ctx, identity, new(testpb.TestSend)))
+	}
 }
 
 func TestSelectActivationPeer_LeastLoadActivation(t *testing.T) {

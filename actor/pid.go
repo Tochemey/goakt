@@ -1360,7 +1360,7 @@ func (pid *PID) Ask(ctx context.Context, to *PID, message any, timeout time.Dura
 		// reply is in hand, the one reply guard is spent, and the timeout
 		// was stopped before it fired. Otherwise it is left to the GC.
 		if stopped {
-			putResponseChannel(to.ctxShard, responseCh)
+			putResponseChannel(responseCh)
 		}
 
 		return result, nil
@@ -3829,7 +3829,12 @@ func (pid *PID) handleCompletion(ctx context.Context, config *pipeConfig, comple
 		return
 	}
 
-	messageContext := newReceiveContext(ctx, pid, to, result)
+	// A piped result is an ordinary message, not an Ask: it is built as a
+	// Tell is, in a pooled context with no reply channel, and detached from
+	// the cancellation of ctx, which the timeout above cancels as this
+	// function returns, before the receiver handles the message.
+	messageContext := getContext(to.ctxShard)
+	messageContext.build(ctx, pid, to, result, true)
 	to.doReceive(messageContext)
 }
 

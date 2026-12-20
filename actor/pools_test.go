@@ -192,3 +192,90 @@ func TestErrorChannel_ConcurrentBorrowReturn(t *testing.T) {
 		t.Fatalf("timeout: potential deadlock in concurrent borrow/return")
 	}
 }
+
+// TestChannelPool verifies the pool of request channels: a fresh channel holds
+// one value, a returned channel comes back empty, and a requester that returns
+// its channel is handed one that was used before.
+func TestChannelPool(t *testing.T) {
+	t.Run("an empty pool hands out a fresh channel with room for one value", func(t *testing.T) {
+		var pool channelPool[error]
+
+		ch := pool.get()
+		if ch == nil || cap(ch) != 1 || len(ch) != 0 {
+			t.Fatalf("expected an empty channel of capacity 1, got cap=%d len=%d", cap(ch), len(ch))
+		}
+	})
+
+	t.Run("a returned channel is drained", func(t *testing.T) {
+		var pool channelPool[error]
+
+		// The pool may drop what it is given, under the race detector on
+		// purpose, so the stale value is looked for on every channel that
+		// comes back: none may carry it.
+		for range 100 {
+			ch := make(chan error, 1)
+			ch <- errors.New("stale")
+			pool.put(ch)
+
+			if got := pool.get(); len(got) != 0 {
+				t.Fatal("a channel came back from the pool with a value in it")
+			}
+		}
+	})
+
+	t.Run("a requester that returns its channel reuses one", func(t *testing.T) {
+		var pool channelPool[any]
+
+		// One requester takes and returns a channel many times. The pool is
+		// per processor and may drop a channel at any time, so reuse is
+		// looked for over the whole run and not from one take to the next.
+		const requests = 100
+		distinct := make(map[chan any]struct{})
+		for range requests {
+			ch := pool.get()
+			distinct[ch] = struct{}{}
+			pool.put(ch)
+		}
+
+		if len(distinct) >= requests {
+			t.Fatalf("expected channels to be reused, got %d distinct channels in %d requests", len(distinct), requests)
+		}
+	})
+
+	t.Run("concurrent requesters never share a channel", func(t *testing.T) {
+		var pool channelPool[int]
+
+		const requesters, requests = 16, 2000
+		var wg sync.WaitGroup
+		failures := make(chan string, requesters)
+
+		for id := range requesters {
+			wg.Go(func() {
+				for i := range requests {
+					ch := pool.get()
+					if len(ch) != 0 {
+						failures <- "a channel was handed out with a value in it"
+						return
+					}
+
+					// A requester is alone on its channel between the take
+					// and the return: what it writes is what it reads.
+					want := id*requests + i
+					ch <- want
+					if got := <-ch; got != want {
+						failures <- "a requester read a value another one wrote"
+						return
+					}
+
+					pool.put(ch)
+				}
+			})
+		}
+
+		wg.Wait()
+		close(failures)
+		for failure := range failures {
+			t.Fatal(failure)
+		}
+	})
+}

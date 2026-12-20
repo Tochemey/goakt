@@ -587,9 +587,9 @@ func TestAsk(t *testing.T) {
 }
 
 // TestAskReturnsItsReplyChannel verifies that an Ask from outside an actor
-// gives its reply channel back to the target's pool shard once the reply is in
-// hand, so the next ask reuses it, and abandons the channel when it times out,
-// since a late reply could still reach it.
+// gives its reply channel back to the pool once the reply is in hand, so a
+// later ask reuses it, and abandons the channel when it times out, since a
+// late reply could still reach it.
 func TestAskReturnsItsReplyChannel(t *testing.T) {
 	ctx := context.Background()
 	sys, err := NewActorSystem("testSys", WithLogger(log.DiscardLogger))
@@ -597,27 +597,15 @@ func TestAskReturnsItsReplyChannel(t *testing.T) {
 	require.NoError(t, sys.Start(ctx))
 	t.Cleanup(func() { _ = sys.Stop(ctx) })
 
-	t.Run("a reply returns the channel to the actor's shard", func(t *testing.T) {
-		pid, err := sys.Spawn(ctx, "responder", NewMockActor())
-		require.NoError(t, err)
-
-		shard := pid.ctxShard
-		drainGrainChannelShard(askReplyChannelPool, shard)
-
-		reply, err := Ask(ctx, pid, new(testpb.TestReply), time.Second)
-		require.NoError(t, err)
-		require.Equal(t, "received message", reply.(*testpb.Reply).GetContent())
-
-		pooled := askReplyChannelPool.shards[shard&askReplyChannelPool.mask].pop()
-		require.NotNil(t, pooled, "a completed ask must return its reply channel")
-		require.Empty(t, pooled, "a pooled channel holds no reply")
+	t.Run("a reply returns the channel, and a timeout abandons it", func(t *testing.T) {
+		requireAskRecyclesItsReplyChannel(t, sys, Ask)
 	})
 
 	t.Run("a steady stream of asks allocates no reply channel", func(t *testing.T) {
 		pid, err := sys.Spawn(ctx, "steady", NewMockActor())
 		require.NoError(t, err)
 
-		// the first asks fill the pool shard; the measured ones reuse it
+		// the first asks put a channel in the pool; the measured ones reuse it
 		for range 10 {
 			_, err := Ask(ctx, pid, new(testpb.TestReply), time.Second)
 			require.NoError(t, err)
@@ -626,11 +614,14 @@ func TestAskReturnsItsReplyChannel(t *testing.T) {
 		// AllocsPerRun counts the whole process, so the responder's reply
 		// object is the one allocation left and the reply channel is none.
 		// Other goroutines of a large test run allocate in the same window,
-		// so the measurement is repeated and one clean sample is enough.
+		// and under the race detector a sync.Pool drops a share of what it
+		// is given, the reply channels and the ask timers included. So one
+		// ask is sampled many times and one clean sample is enough: an ask
+		// that never reused its channel would allocate one in every sample.
 		message := new(testpb.TestReply)
 		var allocs float64
-		for range 10 {
-			allocs = testing.AllocsPerRun(200, func() {
+		for range 100 {
+			allocs = testing.AllocsPerRun(1, func() {
 				_, err := Ask(ctx, pid, message, time.Second)
 				require.NoError(t, err)
 			})
@@ -641,22 +632,6 @@ func TestAskReturnsItsReplyChannel(t *testing.T) {
 		}
 
 		assert.LessOrEqual(t, allocs, 1.0)
-	})
-
-	t.Run("a timed-out ask abandons its channel", func(t *testing.T) {
-		// MockActor stalls on TestTimeout and never replies
-		pid, err := sys.Spawn(ctx, "slow", NewMockActor())
-		require.NoError(t, err)
-
-		shard := pid.ctxShard
-		drainGrainChannelShard(askReplyChannelPool, shard)
-
-		reply, err := Ask(ctx, pid, new(testpb.TestTimeout), 20*time.Millisecond)
-		require.ErrorIs(t, err, errors.ErrRequestTimeout)
-		require.Nil(t, reply)
-
-		pooled := askReplyChannelPool.shards[shard&askReplyChannelPool.mask].pop()
-		require.Nil(t, pooled, "a timed-out ask must abandon its reply channel")
 	})
 }
 

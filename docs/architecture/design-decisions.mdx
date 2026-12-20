@@ -38,7 +38,7 @@ single-actor rate. `sync.Pool` is per-P and may drop everything on GC, which is 
 The pool is sharded by actor: each PID is assigned a home shard at spawn, and contexts for that actor are taken from and
 returned to that shard. Shard count tracks `GOMAXPROCS` so concurrently active actors _spread_ across rings; many actors
 still share a shard. Capacity is a memory cap, not a throughput cap: empty shards allocate, full shards drop for GC.
-Grains use a separate copy of the same ring (`grain_context_pool.go`) plus a sharded Tell-ack channel pool. See the maintainers' book for
+Grains use a separate copy of the same ring (`grain_context_pool.go`). The reply channels of asks and the acknowledgment channels of grain tells are kept per processor, not per shard. See the maintainers' book for
 [the actor ring](https://github.com/tochemey/goakt/blob/main/book/chapters/chap-08.md#the-pool) and [the grain pool](https://github.com/tochemey/goakt/blob/main/book/chapters/chap-14.md#145-the-context-pool).
 
 ## Why `any` instead of `proto.Message` (v4)?

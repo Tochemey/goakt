@@ -315,11 +315,15 @@ func (gctx *GrainContext) Response(resp any) {
 }
 
 // sendAck delivers the processed acknowledgment of a Tell on the context's
-// error channel, when it has one, without blocking: the channel has room for
-// one value and may already hold the Tell's timeout (see ackTimer), in which
-// case the caller is gone and the acknowledgment is dropped with the channel.
+// error channel, when it has one, exactly once and without blocking. The
+// caller returns the channel to its pool as soon as the acknowledgment is in
+// hand, so a second one, from a handler that reports success and then fails
+// or panics, would be read by the Tell that is handed the channel next: the
+// responseClosed guard drops it. The channel has room for one value and may
+// already hold the Tell's timeout (see ackTimer), in which case the caller is
+// gone and the acknowledgment is dropped with the channel.
 func (gctx *GrainContext) sendAck(err error) {
-	if gctx.err == nil {
+	if gctx.err == nil || !gctx.responseClosed.CompareAndSwap(false, true) {
 		return
 	}
 
@@ -327,6 +331,16 @@ func (gctx *GrainContext) sendAck(err error) {
 	case gctx.err <- err:
 	default:
 	}
+}
+
+// returnAckChannel gives back to its pool the acknowledgment channel of a
+// message nobody waits on, a timer tick. The channel is detached from the
+// context first, so nothing reported through the context afterwards can reach
+// the next user of the channel.
+func (gctx *GrainContext) returnAckChannel() {
+	ack := gctx.err
+	gctx.err = nil
+	putGrainErrorChannel(ack)
 }
 
 // sendReply delivers value on the ask reply channel exactly once. The
@@ -1027,9 +1041,9 @@ func (gctx *GrainContext) build(ctx context.Context, pid *grainPID, actorSystem 
 		// Ask replies, success and failure alike, travel on the single
 		// response channel (see sendReply); no error channel is attached.
 		gctx.err = nil
-		gctx.response = getGrainReplyChannel(gctx.poolShard)
+		gctx.response = getGrainReplyChannel()
 	case grainTell:
-		gctx.err = getGrainErrorChannel(gctx.poolShard)
+		gctx.err = getGrainErrorChannel()
 		gctx.response = nil
 	default:
 		gctx.err = nil

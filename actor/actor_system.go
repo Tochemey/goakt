@@ -2777,7 +2777,7 @@ func (x *actorSystem) handleRemoteAsk(ctx context.Context, to *PID, message any,
 		// the timeout was stopped before it fired. Otherwise it is left to
 		// the GC.
 		if stopped {
-			putResponseChannel(to.ctxShard, responseCh)
+			putResponseChannel(responseCh)
 		}
 
 		return
@@ -3863,8 +3863,7 @@ func (x *actorSystem) poisonAllGrains(ctx context.Context) error {
 	for _, pill := range pending {
 		select {
 		case err := <-pill.ack:
-			// The process shard is the context's pool shard: nextGrainContextShard masks it the way the pool does.
-			putGrainErrorChannel(pill.grain.ctxShard, pill.ack)
+			putGrainErrorChannel(pill.ack)
 			x.grains.Delete(pill.grain.getIdentity().String())
 
 			if err != nil {

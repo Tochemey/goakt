@@ -10398,9 +10398,9 @@ func TestAttachSystemActor(t *testing.T) {
 }
 
 // TestHandleRemoteAskReturnsItsReplyChannel verifies that an ask that arrived
-// over remoting gives its reply channel back to the target's pool shard once
-// the reply is in hand, and abandons it when it times out, since a late reply
-// could still reach it.
+// over remoting gives its reply channel back to the pool once the reply is in
+// hand, and abandons it when it times out, since a late reply could still
+// reach it.
 func TestHandleRemoteAskReturnsItsReplyChannel(t *testing.T) {
 	ctx := context.Background()
 	sys, err := NewActorSystem("testSys", WithLogger(log.DiscardLogger))
@@ -10408,39 +10408,7 @@ func TestHandleRemoteAskReturnsItsReplyChannel(t *testing.T) {
 	require.NoError(t, sys.Start(ctx))
 	t.Cleanup(func() { _ = sys.Stop(ctx) })
 
-	impl := sys.(*actorSystem)
-
-	t.Run("a reply returns the channel to the actor's shard", func(t *testing.T) {
-		pid, err := sys.Spawn(ctx, "responder", NewMockActor())
-		require.NoError(t, err)
-
-		shard := pid.ctxShard
-		drainGrainChannelShard(askReplyChannelPool, shard)
-
-		reply, err := impl.handleRemoteAsk(ctx, pid, new(testpb.TestReply), time.Second)
-		require.NoError(t, err)
-		require.Equal(t, "received message", reply.(*testpb.Reply).GetContent())
-
-		pooled := askReplyChannelPool.shards[shard&askReplyChannelPool.mask].pop()
-		require.NotNil(t, pooled, "a completed ask must return its reply channel")
-		require.Empty(t, pooled, "a pooled channel holds no reply")
-	})
-
-	t.Run("a timed-out ask abandons its channel", func(t *testing.T) {
-		// MockActor stalls on TestTimeout and never replies
-		pid, err := sys.Spawn(ctx, "slow", NewMockActor())
-		require.NoError(t, err)
-
-		shard := pid.ctxShard
-		drainGrainChannelShard(askReplyChannelPool, shard)
-
-		reply, err := impl.handleRemoteAsk(ctx, pid, new(testpb.TestTimeout), 20*time.Millisecond)
-		require.ErrorIs(t, err, gerrors.ErrRequestTimeout)
-		require.Nil(t, reply)
-
-		pooled := askReplyChannelPool.shards[shard&askReplyChannelPool.mask].pop()
-		require.Nil(t, pooled, "a timed-out ask must abandon its reply channel")
-	})
+	requireAskRecyclesItsReplyChannel(t, sys, sys.(*actorSystem).handleRemoteAsk)
 }
 
 // TestHandleRemoteAskReturnsWhenContextIsDone verifies that a remote ask whose

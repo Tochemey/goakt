@@ -10517,6 +10517,49 @@ func TestInitPublishesActorStarted(t *testing.T) {
 	assert.NotContains(t, started, unobserved.Path().String())
 }
 
+// TestPipeToDeliversAnOrdinaryMessage verifies that the result of a piped
+// task reaches its receiver as a message that is not an Ask: it carries no
+// reply channel, so it takes none from the pool of the asks, and its context
+// is not cancelled, also when the pipe ran under a timeout, whose
+// cancellation ends with the pipe and not with the message.
+func TestPipeToDeliversAnOrdinaryMessage(t *testing.T) {
+	ctx := context.Background()
+	actorSystem, err := NewActorSystem("testSys", WithLogger(log.DiscardLogger))
+	require.NoError(t, err)
+	require.NoError(t, actorSystem.Start(ctx))
+	t.Cleanup(func() { _ = actorSystem.Stop(ctx) })
+
+	type delivery struct {
+		reply chan any
+		err   error
+	}
+
+	for name, opts := range map[string][]PipeOption{
+		"without a timeout": nil,
+		"under a timeout":   {WithTimeout(time.Minute)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			delivered := make(chan delivery, 1)
+			receiver := spawnReentrancyActor(t, actorSystem, ctx, "receiver-"+uuid.NewString(), func(rctx *ReceiveContext) {
+				if _, ok := rctx.Message().(*testpb.Reply); ok {
+					delivered <- delivery{reply: rctx.response, err: rctx.Context().Err()}
+				}
+			})
+			piper := spawnReentrancyActor(t, actorSystem, ctx, "piper-"+uuid.NewString(), func(*ReceiveContext) {})
+
+			require.NoError(t, piper.PipeTo(ctx, receiver, func() (any, error) { return new(testpb.Reply), nil }, opts...))
+
+			select {
+			case got := <-delivered:
+				require.Nil(t, got.reply, "a piped result is not an Ask and must carry no reply channel")
+				require.NoError(t, got.err, "the message must not arrive with a cancelled context")
+			case <-time.After(5 * time.Second):
+				t.Fatal("the piped result never arrived")
+			}
+		})
+	}
+}
+
 func TestAskReusesReplyChannels(t *testing.T) {
 	ctx := context.Background()
 	actorSystem, err := NewActorSystem("testSys", WithLogger(log.DiscardLogger))
@@ -10530,7 +10573,7 @@ func TestAskReusesReplyChannels(t *testing.T) {
 	require.NoError(t, err)
 
 	t.Run("a steady stream of asks allocates no reply channel", func(t *testing.T) {
-		// the first asks fill the pool shard; the measured ones reuse it
+		// the first asks put a channel in the pool; the measured ones reuse it
 		for range 10 {
 			_, err := asker.Ask(ctx, responder, new(testpb.TestReply), time.Second)
 			require.NoError(t, err)
@@ -10539,11 +10582,14 @@ func TestAskReusesReplyChannels(t *testing.T) {
 		// AllocsPerRun counts the whole process, so the responder's reply
 		// object is the one allocation left and the reply channel is none.
 		// Other goroutines of a large test run allocate in the same window,
-		// so the measurement is repeated and one clean sample is enough.
+		// and under the race detector a sync.Pool drops a share of what it
+		// is given, the reply channels and the ask timers included. So one
+		// ask is sampled many times and one clean sample is enough: an ask
+		// that never reused its channel would allocate one in every sample.
 		message := new(testpb.TestReply)
 		var allocs float64
-		for range 10 {
-			allocs = testing.AllocsPerRun(200, func() {
+		for range 100 {
+			allocs = testing.AllocsPerRun(1, func() {
 				_, err := asker.Ask(ctx, responder, message, time.Second)
 				require.NoError(t, err)
 			})

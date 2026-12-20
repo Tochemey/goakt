@@ -94,7 +94,7 @@ func Ask(ctx context.Context, to *PID, message any, timeout time.Duration) (resp
 		// the timeout was stopped before it fired. Otherwise it is left to
 		// the GC.
 		if stopped {
-			putResponseChannel(to.ctxShard, responseCh)
+			putResponseChannel(responseCh)
 		}
 
 		return

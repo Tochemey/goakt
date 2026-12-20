@@ -844,22 +844,6 @@ func (rctx *ReceiveContext) getError() error {
 	return rctx.err
 }
 
-// newReceiveContext constructs a ReceiveContext for internal use by the runtime.
-//
-// Callers should prefer the context provided by the framework during message delivery.
-func newReceiveContext(ctx context.Context, from, to *PID, message any) *ReceiveContext {
-	// create a message receiveContext
-	rc := &ReceiveContext{
-		ctx:      ctx,
-		message:  message,
-		sender:   from,
-		response: getResponseChannel(replyShard(to)),
-		self:     to,
-	}
-	rc.responseClosed.Store(false)
-	return rc
-}
-
 // build initializes or reuses a ReceiveContext instance for internal dispatch.
 //
 // If async is true, the context is derived with context.WithoutCancel to prevent
@@ -882,18 +866,8 @@ func (rctx *ReceiveContext) build(ctx context.Context, from, to *PID, message an
 
 	rctx.responseClosed.Store(false)
 	rctx.ctx = ctx
-	rctx.response = getResponseChannel(to.ctxShard)
+	rctx.response = getResponseChannel()
 	return rctx
-}
-
-// replyShard returns the reply-channel pool shard of an ask to pid: the
-// actor's context-pool shard, or shard 0 when there is no actor.
-func replyShard(pid *PID) uint32 {
-	if pid == nil {
-		return 0
-	}
-
-	return pid.ctxShard
 }
 
 // inheritReplyRoute gives a forwarded message the reply route of the message
