@@ -87,7 +87,7 @@ The option's comment explains the other trade-off. A handler that blocks, on a d
 
 ### Turn budget
 
-The budget of 32 messages spreads the cost of parking and waking a worker over a batch, and bounds how long one actor can keep a worker from its peers (`dispatcherThroughput` in `actor/dispatcher.go`). The option's comment names a second gain from a larger budget, often the larger one: handling one actor's messages back to back keeps its mailbox, its state and its handler's code in the CPU caches. Past some point the system is bound by the handlers rather than by scheduling, and raising the budget gains nothing more (`WithThroughputBudget` in `actor/option.go`).
+The budget of 32 messages spreads the cost of parking and waking a worker over a batch, and bounds how long one actor can keep a worker from its peers (`dispatcherThroughput` in `actor/dispatcher.go`). The option's comment names a second gain from a larger budget, often the larger one: handling one actor's messages back to back keeps its mailbox, its state and its handler's code in the CPU caches. Past some point the system is bound by the handlers rather than by scheduling, and raising the budget gains nothing more (`WithThroughputBudget` in `actor/option.go`). The budget bounds a turn only while another actor waits for the worker: with none waiting, a turn whose budget is spent goes on with a new one ([§7.3](#73-one-turn)).
 
 ### Other goroutines
 
@@ -110,7 +110,7 @@ Every PID has a `dispatchState`: one atomic word holding `Idle`, `Scheduled` or 
 |---|---|---|
 | Idle to Scheduled | `TrySchedule` | a producer, after enqueuing; the winner pushes the actor onto the ready queue |
 | Scheduled to Processing | `TakeForProcessing` | the worker that took the actor from the ready queue |
-| Processing to Scheduled | `YieldToScheduled` | the turn, when its budget is spent |
+| Processing to Scheduled | `YieldToScheduled` | the turn, when its budget is spent and another actor waits for its worker |
 | Processing to Idle | `reset` | the turn, when it finds nothing left to do (see below for the restart) |
 | Idle to Processing | `TakeIdleForStop` | passivation ([Chapter 10, §10.5](chap-10.md#105-one-attempt)), to own an idle actor while it stops it |
 
@@ -119,7 +119,7 @@ stateDiagram-v2
     [*] --> Idle
     Idle --> Scheduled: TrySchedule (a producer wins the swap and pushes the actor)
     Scheduled --> Processing: TakeForProcessing (the worker that took the actor)
-    Processing --> Scheduled: YieldToScheduled (budget spent, back onto the local ring)
+    Processing --> Scheduled: YieldToScheduled (budget spent and an actor waiting, back onto the local ring)
     Processing --> Idle: reset (nothing left to do)
     Idle --> Processing: TakeIdleForStop (passivation)
 ```
@@ -142,9 +142,9 @@ Because the reset comes before the check, every message falls into one of two ca
 
 ## 7.3 One turn
 
-One turn is one bounded visit of an actor by a worker: claim the actor, drain up to the throughput budget, then yield or go idle.
+One turn is one visit of an actor by a worker: claim the actor, drain up to the throughput budget, then yield to an actor that waits for the worker, go on with a new budget when none does, or go idle.
 
-`PID.runTurn` (`actor/pid.go`) starts by claiming the actor with `TakeForProcessing`. A worker that loses this race returns at once: the actor is already owned. It then publishes its worker in `turnWorker`, reads the clock once, records the turn's start for the run-next age rule ([§7.5](#run-next-slot-rules)), and loops for at most the dispatcher's budget of iterations. Each iteration does the first of these that applies:
+`PID.runTurn` (`actor/pid.go`) starts by claiming the actor with `TakeForProcessing`. A worker that loses this race returns at once: the actor is already owned. It then publishes its worker in `turnWorker`, and for each budget reads the clock, records the turn's start for the run-next age rule ([§7.5](#run-next-slot-rules)), and loops for the dispatcher's budget of iterations. Each iteration does the first of these that applies:
 
 1. **Run a pending `PostStart`** (`PID.runPendingPostStart`). It has its own slot on the PID, filled by `PID.armPostStart` before the actor is announced as running. The turn checks the slot at every message boundary, because a restart can arm it while a turn is already running.
 2. **Take one control message** from the system queue and dispatch it ([§7.4](#74-the-system-queue)).
@@ -154,14 +154,19 @@ One turn is one bounded visit of an actor by a worker: claim the actor, drain up
 
 The budget counts iterations, so a control message or a `PostStart` uses one as a user message does. `turnWorker` is cleared before every release of the actor: when the turn gives it up as withheld, when it finds nothing left, and when it yields. A send made from the turn reads it to schedule its recipient locally ([§7.5](#where-an-actor-goes)).
 
-When the loop runs out of budget, the turn moves the actor to `Scheduled` and pushes it onto **its own worker's local ring** with `worker.reschedule` (`actor/worker.go`). It does so without looking whether work remains: an actor whose queues emptied on its last message is simply taken again, finds nothing, and goes to `Idle` through `finishOrReclaim`. The actor is appended at the **tail** of the ring, not to the run-next slot, so a busy actor cannot keep its worker from the others on that ring.
+When the loop runs out of budget, the turn asks its worker whether an actor is waiting for it (`worker.hasWaitingWork` in `actor/worker.go`): one in the worker's run-next slot or on its ring, which only a turn on this worker fills, or one on the global queue, which every worker serves. The check is three atomic loads and takes no lock.
+
+- **An actor waits.** The turn moves its actor to `Scheduled` and pushes it onto **its own worker's local ring** with `worker.reschedule` (`actor/worker.go`). It does so without looking whether work remains: an actor whose queues emptied on its last message is simply taken again, finds nothing, and goes to `Idle` through `finishOrReclaim`. The actor is appended at the **tail** of the ring, not to the run-next slot, so a busy actor cannot keep its worker from the others on that ring.
+- **None waits.** The turn keeps the actor and starts a new budget: it reads the clock and records the turn's start again, as a new turn would, so the actor's last activity and the age of the run-next slot are still measured per budget. The timestamp is declared inside the loop over budgets and not reassigned, and the budget is read in the loop statement and not kept in a variable: carried from one budget to the next, the timestamp cost every iteration of the message loop a copy and the budget every turn a reload, which together showed as about half a percent on a two-actor exchange that never spends its budget. A yield here would put the actor on the ring, wake a parked sibling to steal it ([§7.5](#waking-and-parking)), and take it straight back: a round trip through the ring and a thread woken for nothing, once per budget. No other actor loses by the turn going on, since none is waiting, and the next budget is checked the same way.
 
 ```mermaid
 flowchart TD
     A["worker takes the actor"] --> B{"TakeForProcessing wins?"}
     B -->|"no"| Z["return: already owned"]
     B -->|"yes"| C["budget iterations left?"]
-    C -->|"no"| Y["YieldToScheduled, reschedule on own ring"]
+    C -->|"no"| W{"an actor waiting for the worker?"}
+    W -->|"yes"| Y["YieldToScheduled, reschedule on own ring"]
+    W -->|"no"| R["new budget, clock read again"] --> C
     C -->|"yes"| D{"PostStart pending?"}
     D -->|"yes"| E["run PostStart"] --> C
     D -->|"no"| F{"control message?"}
@@ -297,7 +302,7 @@ The atomics are sequentially consistent, so at least one side sees the other. If
 
 ### Saturation
 
-A worker reads its own local ring before the global queue, and a busy actor that spends its budget goes back onto that same ring. If that were the only rule, a worker serving an actor whose mailbox never drains would never reach the global queue, and with every worker in that state an actor that became ready meanwhile would wait until one of those mailboxes emptied. So every 61st take, a worker reads the global queue first (`globalQueueCheckInterval` in `actor/ready_queue.go`), as Go's own scheduler does with its global run queue; the comment adds that the odd number avoids falling into step with other periodic work. The count is kept on the worker's local ring and touched only by its owner (`localQueue`). A waiting actor is therefore reached within 61 turns of the busy ones; with slow handlers that can still take a while.
+A worker reads its own local ring before the global queue, and a busy actor that yields, which it does at every spent budget while the global queue holds an actor, goes back onto that same ring. If that were the only rule, a worker serving an actor whose mailbox never drains would never reach the global queue, and with every worker in that state an actor that became ready meanwhile would wait until one of those mailboxes emptied. So every 61st take, a worker reads the global queue first (`globalQueueCheckInterval` in `actor/ready_queue.go`), as Go's own scheduler does with its global run queue; the comment adds that the odd number avoids falling into step with other periodic work. The count is kept on the worker's local ring and touched only by its owner (`localQueue`). A waiting actor is therefore reached within 61 turns of the busy ones; with slow handlers that can still take a while.
 
 The run-next slot needs the same kind of bound for the worker's own ring. Two actors exchanging messages refill the slot at every take, and the slot is read before the ring, so the actors waiting on that ring would wait for as long as the pair talked. After `runnextChainLimit` consecutive takes from the slot, 61 again, while the ring holds actors, the slot's actor goes to the back of the ring, or through `readyQueue.push` when the ring is full, and the ring is served (`localQueue.takeRunnext`). The Go scheduler bounds the same chain with the time slice a `runnext` goroutine inherits from the one that readied it.
 
@@ -331,6 +336,7 @@ A stopped dispatcher cannot be started again. `dispatcher.renewed` returns it un
 | A schedulable that its worker reschedules is run again | `TestWorkerRescheduleUsesLocalQueue` in `actor/dispatcher_test.go` |
 | A send from a turn schedules its recipient on the turn's worker, in its run-next slot and then on its ring, and on the recipient's own dispatcher otherwise | `TestPIDScheduleFrom` in `actor/pid_test.go`; `TestReceiveContextTellSchedulesOnTheTurnWorker` in `actor/receive_context_test.go`; `TestWorkerScheduleLocalFillsTheRunnextSlotThenTheRing` in `actor/worker_test.go` |
 | A yielding actor goes to the ring, not the run-next slot | `TestWorkerRescheduleGoesToTheRing` in `actor/worker_test.go` |
+| A turn whose budget is spent keeps the actor while nothing waits for its worker, and yields once an actor waits in the worker's run-next slot, on its ring or on the global queue | `TestPIDTurnAtBudgetExhaustion` in `actor/pid_test.go`; `TestWorkerHasWaitingWork` in `actor/worker_test.go` |
 | The owner runs its run-next slot before its ring; a thief takes the slot only from a turn that has run for `runnextStealAge` | `TestLocalQueueRunnext`, `TestReadyQueueTakeRunsRunnextBeforeTheRing` and `TestReadyQueueStealsRunnextOnlyFromALongTurn` in `actor/ready_queue_test.go` |
 | A turn hands its run-next slot off before an `Ask`, so an actor that tells and then asks the same actor gets its reply | `TestWorkerHandoffRunnextMovesTheActorToTheRing` in `actor/worker_test.go`; `TestAskFromATurnHandsOffTheActorItReadied` in `actor/pid_test.go` |
 | The watchdog runs the slot's actor elsewhere when the turn blocks in user code, and disarms once the slots are empty | `TestDispatcherWatchdogRescuesARunnextActorFromABlockedTurn` in `actor/dispatcher_test.go` |

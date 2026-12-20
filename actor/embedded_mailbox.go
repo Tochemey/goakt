@@ -55,6 +55,14 @@ const mailboxFirstSegmentSlots = 8
 // reduced to stays consistent across the wrap only when the length divides it.
 const mailboxSpareSegments = 32
 
+// mailboxYieldSegments is how many segments the consumer must be behind for a
+// producer that links a segment to give up its processor once (see
+// embeddedMailbox.link). It is the number of spares: at that backlog every
+// spare is linked, so each further link allocates a segment the garbage
+// collector frees later, and the mailbox of an actor whose senders outrun it
+// grows for as long as they do.
+const mailboxYieldSegments = mailboxSpareSegments
+
 // mailboxGenerationShift splits a segment cursor: the bits above it hold the
 // segment's reuse generation, the bits below it the slots claimed in that
 // generation.
@@ -124,6 +132,15 @@ type mailboxSegment struct {
 	// under an older generation may have consumed. Generations wrap, so it is
 	// compared with linkedInGeneration, not with the ordering of its values.
 	linked atomic.Uint64
+	// sequence numbers the segments in the order they were linked: zero for
+	// an actor's first segment, and one more than its predecessor's for a
+	// linked one, whether new or a spare. The difference between the tail's
+	// and the head's is how many segments the consumer is behind (see
+	// segmentsBehind). The producer that links a segment writes it before it
+	// publishes the segment. The producer that links the next one reads it,
+	// and so does the consumer when it moves to the segment, to publish it as
+	// the head's (see mailboxSpareRing.head).
+	sequence atomic.Uint64
 	// slots holds the messages in claim order. It is the storage allocated
 	// with the segment by newMailboxSegment: mailboxFirstSegmentSlots for an
 	// actor's first segment, mailboxSegmentSlots for every later one.
@@ -139,6 +156,14 @@ type mailboxSpareRing struct {
 	segments [mailboxSpareSegments]atomic.Pointer[mailboxSegment]
 	push     atomic.Uint32
 	pop      atomic.Uint32
+	// head is the sequence of the segment the consumer reads. The consumer
+	// stores it each time it moves to the next segment, and a producer that
+	// links reads it to count the segments the consumer is behind (see
+	// segmentsBehind). It is kept here, next to the counters that producer
+	// already reads to take a spare, so counting the backlog reads no cache
+	// line a link did not read before. The PID's head pointer is not read for
+	// it: it shares a cache line with fields the turn writes for every message.
+	head atomic.Uint64
 }
 
 // embeddedMailboxState is the part of the default mailbox that does not fit in
@@ -250,6 +275,7 @@ func (x *embeddedMailbox) Dequeue() *ReceiveContext {
 
 		x.mailboxHead.Store(next)
 		state.read.Store(0)
+		state.spareRing().head.Store(next.sequence.Load())
 		x.recycle(segment)
 		segment = next
 	}
@@ -428,14 +454,60 @@ func (x *embeddedMailbox) claimLink(full *mailboxSegment, generation uint64) boo
 // link appends a segment after full, a spare when there is one, and makes it
 // the tail. Only the producer that won claimLink for the generation calls it,
 // so no two producers link the same segment.
+//
+// Once the segment is the tail, a producer that finds the consumer
+// mailboxYieldSegments or more behind gives up its processor once, with
+// runtime.Gosched. A sender that outruns the actor, such as a goroutine
+// telling in a loop, otherwise fills segments faster than the actor empties
+// them: the spares run out, every link allocates, and the backlog grows until
+// the sender stops. The pause costs such a sender one pass through the Go
+// scheduler per segment, which is enough for an actor of comparable speed to
+// catch up, so the segments in use stay close to the spares.
+//
+// The pause is not a wait for the actor. It ends when the scheduler resumes
+// the goroutine, whatever the actor has done, so a send never blocks on a
+// slow or stopped actor and the mailbox stays unbounded. It comes after the
+// new tail is published, so no other producer waits for the one that pauses.
+// It touches nothing the consumer owns: the actor is still run by one worker
+// at a time, and messages keep their order.
+//
+// The pause is taken by whichever producer links, whoever it is. That
+// includes the actor's own turn when it tells itself or replays its stash
+// past the spares, although nothing catches up while it pauses: an actor
+// telling itself millions of messages from one handler runs about a sixth
+// slower for it. Telling those producers apart needs a check on every send,
+// which cost the two-actor exchange half a percent when it was tried.
 func (x *embeddedMailbox) link(full *mailboxSegment) {
 	next := x.embedded.takeSpare()
 	if next == nil {
 		next = newMailboxSegment(mailboxSegmentSlots)
 	}
 
+	sequence := full.sequence.Load() + 1
+	next.sequence.Store(sequence)
 	full.next.Store(next)
 	x.mailboxTail.Store(next)
+
+	if x.segmentsBehind(sequence) >= mailboxYieldSegments {
+		runtime.Gosched()
+	}
+}
+
+// segmentsBehind returns how many segments lie between the head, which the
+// consumer reads, and the segment numbered tail, which a producer has just
+// linked. It is zero while the consumer reads the tail. A linking producer
+// calls it. The head's sequence is the one the consumer last published on the
+// spare ring, zero before it has finished its first segment; a consumer that
+// has moved on since only makes the result too large by the segments it
+// finished meanwhile, and one that has already passed the linked segment
+// makes it negative.
+func (x *embeddedMailbox) segmentsBehind(tail uint64) int64 {
+	ring := x.embedded.spares.Load()
+	if ring == nil {
+		return int64(tail)
+	}
+
+	return int64(tail - ring.head.Load())
 }
 
 // awaitLink waits while the producer that won claimLink links the segment
@@ -519,16 +591,22 @@ func (s *embeddedMailboxState) takeSpare() *mailboxSegment {
 	return segment
 }
 
-// offerSpare pushes a drained segment onto the spares, allocating the ring on
-// the first push, and reports whether there was room for it. Only the consumer
-// calls it.
-func (s *embeddedMailboxState) offerSpare(segment *mailboxSegment) bool {
+// spareRing returns the ring of spares, allocating it on the first call: the
+// first time the consumer moves past a segment. Only the consumer calls it.
+func (s *embeddedMailboxState) spareRing() *mailboxSpareRing {
 	ring := s.spares.Load()
 	if ring == nil {
 		ring = new(mailboxSpareRing)
 		s.spares.Store(ring)
 	}
 
+	return ring
+}
+
+// offerSpare pushes a drained segment onto the spares and reports whether
+// there was room for it. Only the consumer calls it.
+func (s *embeddedMailboxState) offerSpare(segment *mailboxSegment) bool {
+	ring := s.spareRing()
 	push := ring.push.Load()
 	if push-ring.pop.Load() == mailboxSpareSegments {
 		return false

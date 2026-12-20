@@ -44,7 +44,10 @@ Without `WithMailbox`, the actor uses the default mailbox, a lock-free FIFO queu
   actor. It never blocks and never drops. It stores each message in a slot of a fixed-size segment and reuses segments
   once they are drained, so a `Tell` between local actors allocates nothing, and an actor that never receives a message
   holds no segment. An actor that has received messages keeps its segment, about 2 KiB, while it lives, and one more
-  after a backlog of more than 32 messages. Use it unless you have a reason not to.
+  after a backlog of more than 32 messages. A sender that gets about a thousand messages ahead of the actor gives up
+  its processor for a moment once every 32 messages. An actor of similar speed then catches up and the mailbox stops
+  growing; the send still never waits for the actor, so a much slower actor accumulates messages as before. Use it
+  unless you have a reason not to.
 - **`UnboundedMailbox`** is the same kind of queue as a separate object: a lock-free multi-producer, single-consumer
   linked list with no capacity limit. It never blocks and never drops.
 - **`UnboundedSegmentedMailbox`** stores messages in pooled, fixed-size array segments. It keeps the unbounded,

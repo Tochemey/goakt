@@ -1012,11 +1012,9 @@ func (x *actorSystem) localOneWayTellGrain(ctx context.Context, pid *grainPID, i
 // for an unrelated message at any point after, so only the per-request
 // response channel captured before the handoff may be touched from then on.
 // A reply arriving after this Ask gives up lands in that unreachable channel
-// and is dropped with it. The reply channel goes home to the shard it was
-// fetched from once the reply is in hand; poolShard is written once at
-// allocation, so reading it after the mailbox handoff is race-free. The
-// timeout and cancellation paths abandon the channel instead, because a late
-// reply could still reach it.
+// and is dropped with it. The reply channel goes back to its pool once the
+// reply is in hand. The timeout and cancellation paths abandon the channel
+// instead, because a late reply could still reach it.
 func (x *actorSystem) localAskGrain(ctx context.Context, pid *grainPID, id *GrainIdentity, message any, timeout time.Duration) (any, error) {
 	grainContext := getGrainContext(pid.ctxShard)
 	grainContext.build(ctx, pid, x, id, message, grainAsk)
@@ -1024,7 +1022,6 @@ func (x *actorSystem) localAskGrain(ctx context.Context, pid *grainPID, id *Grai
 	grainContext.deadline = askDeadline(ctx, timeout)
 
 	responseCh := grainContext.response
-	shard := grainContext.poolShard
 
 	// The timeout is delivered into responseCh (see askTimer), so the caller
 	// parks on that channel and its context only.
@@ -1040,7 +1037,7 @@ func (x *actorSystem) localAskGrain(ctx context.Context, pid *grainPID, id *Grai
 		// The channel is reused only when nothing else can reach it: the
 		// reply is in hand and the timeout was stopped before it fired.
 		if stopped {
-			putGrainReplyChannel(shard, responseCh)
+			putGrainReplyChannel(responseCh)
 		}
 
 		// Failures reported by the handler ride the same reply channel,
@@ -1058,17 +1055,15 @@ func (x *actorSystem) localAskGrain(ctx context.Context, pid *grainPID, id *Grai
 
 // localTellGrain delivers message to pid and blocks for the processed
 // acknowledgement on the per-request error channel, bounded by timeout and
-// ctx. The ack channel goes home to the shard it was fetched from; poolShard
-// is written once at allocation, so reading it after the mailbox handoff is
-// race-free. The timeout and cancellation paths abandon the channel, because
-// the grain may still be processing and could send on it later.
+// ctx. The ack channel goes back to its pool once the ack is in hand. The
+// timeout and cancellation paths abandon the channel, because the grain may
+// still be processing and could send on it later.
 func (x *actorSystem) localTellGrain(ctx context.Context, pid *grainPID, id *GrainIdentity, message any, timeout time.Duration) error {
 	grainContext := getGrainContext(pid.ctxShard)
 	grainContext.build(ctx, pid, x, id, message, grainTell)
 	grainContext.timeout = timeout
 
 	errCh := grainContext.err
-	shard := grainContext.poolShard
 
 	// The timeout is delivered into errCh (see ackTimer), so the caller
 	// parks on that channel and its context only.
@@ -1085,7 +1080,7 @@ func (x *actorSystem) localTellGrain(ctx context.Context, pid *grainPID, id *Gra
 		// acknowledgment is in hand and the timeout was stopped before it
 		// fired.
 		if stopped {
-			putGrainErrorChannel(shard, errCh)
+			putGrainErrorChannel(errCh)
 		}
 
 		return err

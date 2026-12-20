@@ -292,7 +292,7 @@ The cost: a remote message must have a registered serializer. `RemoteTell` and `
 
 ### Why a fixed dispatcher pool
 
-Actors are scheduled onto a pool of `max(GOMAXPROCS, 2)` workers instead of a goroutine each, as in Akka, Pekko, Erlang and Orleans. The number of goroutines stays near the worker count instead of growing with the number of active actors, and a per-turn budget of 32 messages bounds how long one actor holds a worker. The cost is that a handler that blocks holds its worker for the whole wait. [Chapter 7, §7.1](chapters/chap-07.md#71-the-pieces) gives the measured trade-offs of a larger pool; a group of blocking actors can be given a pool of its own with a named dispatcher ([Chapter 7, named dispatchers](chapters/chap-07.md#named-dispatchers)).
+Actors are scheduled onto a pool of `max(GOMAXPROCS, 2)` workers instead of a goroutine each, as in Akka, Pekko, Erlang and Orleans. The number of goroutines stays near the worker count instead of growing with the number of active actors, and a per-turn budget of 32 messages bounds how long one actor holds a worker while another waits for it. The cost is that a handler that blocks holds its worker for the whole wait. [Chapter 7, §7.1](chapters/chap-07.md#71-the-pieces) gives the measured trade-offs of a larger pool; a group of blocking actors can be given a pool of its own with a named dispatcher ([Chapter 7, named dispatchers](chapters/chap-07.md#named-dispatchers)).
 
 ### Why a custom TCP protocol instead of gRPC
 
@@ -452,4 +452,4 @@ Each datacenter is an independent cluster; nothing in the registry is shared bet
 | **Serializer** | Converts a message to self-describing bytes and back for remoting (`remote.Serializer`; [Chapter 17, §17.2](chapters/chap-17.md#172-serializers)). |
 | **Stash** | A side buffer where an actor parks messages to handle later ([Chapter 8, §8.4](chapters/chap-08.md#84-the-stash)). |
 | **Supervisor** | The failure policy an actor is spawned with: a strategy (one-for-one or one-for-all), rules from error type to directive, and retry and backoff settings. The failing actor's own supervisor decides; its parent carries the directive out ([Chapter 9](chapters/chap-09.md)). |
-| **Turn** | One run of an actor on a worker: up to the throughput budget of messages, control messages first ([Chapter 7, §7.3](chapters/chap-07.md#73-one-turn)). |
+| **Turn** | One run of an actor on a worker: up to the throughput budget of messages while another actor waits for the worker, control messages first ([Chapter 7, §7.3](chapters/chap-07.md#73-one-turn)). |

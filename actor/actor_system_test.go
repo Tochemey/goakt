@@ -10397,6 +10397,20 @@ func TestAttachSystemActor(t *testing.T) {
 	require.NoError(t, sys.Stop(ctx))
 }
 
+// TestHandleRemoteAskReturnsItsReplyChannel verifies that an ask that arrived
+// over remoting gives its reply channel back to the pool once the reply is in
+// hand, and abandons it when it times out, since a late reply could still
+// reach it.
+func TestHandleRemoteAskReturnsItsReplyChannel(t *testing.T) {
+	ctx := context.Background()
+	sys, err := NewActorSystem("testSys", WithLogger(log.DiscardLogger))
+	require.NoError(t, err)
+	require.NoError(t, sys.Start(ctx))
+	t.Cleanup(func() { _ = sys.Stop(ctx) })
+
+	requireAskRecyclesItsReplyChannel(t, sys, sys.(*actorSystem).handleRemoteAsk)
+}
+
 // TestHandleRemoteAskReturnsWhenContextIsDone verifies that a remote ask whose
 // context ends before the actor replies returns then, with the context's error
 // joined to ErrRequestTimeout, instead of waiting for its own timeout.

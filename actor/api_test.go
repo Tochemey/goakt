@@ -586,6 +586,55 @@ func TestAsk(t *testing.T) {
 	})
 }
 
+// TestAskReturnsItsReplyChannel verifies that an Ask from outside an actor
+// gives its reply channel back to the pool once the reply is in hand, so a
+// later ask reuses it, and abandons the channel when it times out, since a
+// late reply could still reach it.
+func TestAskReturnsItsReplyChannel(t *testing.T) {
+	ctx := context.Background()
+	sys, err := NewActorSystem("testSys", WithLogger(log.DiscardLogger))
+	require.NoError(t, err)
+	require.NoError(t, sys.Start(ctx))
+	t.Cleanup(func() { _ = sys.Stop(ctx) })
+
+	t.Run("a reply returns the channel, and a timeout abandons it", func(t *testing.T) {
+		requireAskRecyclesItsReplyChannel(t, sys, Ask)
+	})
+
+	t.Run("a steady stream of asks allocates no reply channel", func(t *testing.T) {
+		pid, err := sys.Spawn(ctx, "steady", NewMockActor())
+		require.NoError(t, err)
+
+		// the first asks put a channel in the pool; the measured ones reuse it
+		for range 10 {
+			_, err := Ask(ctx, pid, new(testpb.TestReply), time.Second)
+			require.NoError(t, err)
+		}
+
+		// AllocsPerRun counts the whole process, so the responder's reply
+		// object is the one allocation left and the reply channel is none.
+		// Other goroutines of a large test run allocate in the same window,
+		// and under the race detector a sync.Pool drops a share of what it
+		// is given, the reply channels and the ask timers included. So one
+		// ask is sampled many times and one clean sample is enough: an ask
+		// that never reused its channel would allocate one in every sample.
+		message := new(testpb.TestReply)
+		var allocs float64
+		for range 100 {
+			allocs = testing.AllocsPerRun(1, func() {
+				_, err := Ask(ctx, pid, message, time.Second)
+				require.NoError(t, err)
+			})
+
+			if allocs <= 1 {
+				break
+			}
+		}
+
+		assert.LessOrEqual(t, allocs, 1.0)
+	})
+}
+
 // TestAsk_DecodesARemoteReplyOfAnotherSerializer asks an actor from the other
 // nodes of a three-node cluster with a CBOR request it answers with a proto
 // reply, and with a proto request it answers with a CBOR reply: each reply

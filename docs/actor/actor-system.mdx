@@ -185,6 +185,10 @@ system, err := actor.NewActorSystem("my-system",
 Values of zero or less keep the default. A yield is a pause, not a reorder: the messages left in the mailbox are handled
 in order on the actor's next turn.
 
+The budget only matters while another actor or grain is waiting for the worker. When none is, a busy actor keeps its
+worker past the budget instead of yielding and being taken straight back, so a single hot actor on an otherwise idle
+system pays no scheduling cost per budget.
+
 ### Worker pool size
 
 The pool defaults to `max(GOMAXPROCS, 2)` workers, one per OS thread, which is right for handlers that compute and

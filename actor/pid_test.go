@@ -10182,9 +10182,10 @@ func TestPIDTurnPublishesItsWorker(t *testing.T) {
 }
 
 // TestPIDYieldClearsTurnWorker verifies that a turn that spends its budget
-// clears its worker before it yields the actor, so a send made by the next
-// owner's turn never schedules on this worker, and that the yielded actor goes
-// back on this worker's own ring.
+// while another actor waits for its worker clears its worker before it yields
+// the actor, so a send made by the next owner's turn never schedules on this
+// worker, and that the yielded actor goes back on this worker's own ring,
+// behind the one that waited.
 func TestPIDYieldClearsTurnWorker(t *testing.T) {
 	d := newDispatcher(2, 1)
 	pid := newDispatchTestPID(d)
@@ -10202,14 +10203,97 @@ func TestPIDYieldClearsTurnWorker(t *testing.T) {
 	mailbox.put(context.Background(), nil, new(testpb.TestSend))
 	require.True(t, pid.schedState.TrySchedule())
 
+	waiting := NewMockSchedulable(1)
+	d.workers[0].reschedule(waiting)
+
 	pid.runTurn(d.workers[0])
 
 	require.Equal(t, 1, handled, "a budget of one handles one message")
 	require.Same(t, d.workers[0], during, "the handler must see its turn's worker")
 	require.Nil(t, pid.currentWorker(), "the worker must be cleared before the yield")
 	require.Equal(t, dispatchScheduled, pid.schedState.v.Load())
-	require.Equal(t, 1, d.readyQueue.locals[0].length())
+	require.Equal(t, 2, d.readyQueue.locals[0].length())
+	require.Same(t, waiting, d.readyQueue.locals[0].popFront().(*MockSchedulable), "the actor that waited runs first")
 	require.False(t, pid.mailbox.IsEmpty())
+}
+
+// TestPIDTurnAtBudgetExhaustion verifies what a turn does when its budget is
+// spent: with no actor waiting for its worker it keeps the actor and goes on
+// with a new budget, and it yields as soon as one waits.
+func TestPIDTurnAtBudgetExhaustion(t *testing.T) {
+	t.Run("keeps the actor when nothing waits", func(t *testing.T) {
+		d := newDispatcher(2, 1)
+		pid := newDispatchTestPID(d)
+		pid.behaviorStack = newBehaviorStack()
+
+		var (
+			workers []*worker
+			starts  []int64
+		)
+
+		pid.behaviorStack.Push(func(rctx *ReceiveContext) {
+			workers = append(workers, rctx.Self().currentWorker())
+			starts = append(starts, d.readyQueue.locals[0].turnStart.Load())
+			// the next budget must start measurably later
+			pause.For(time.Millisecond)
+		})
+
+		mailbox := (*embeddedMailbox)(pid)
+		for range 3 {
+			mailbox.put(context.Background(), nil, new(testpb.TestSend))
+		}
+
+		require.True(t, pid.schedState.TrySchedule())
+
+		pid.runTurn(d.workers[0])
+
+		require.Len(t, workers, 3, "one turn handles every message, a budget of one at a time")
+		for _, w := range workers {
+			require.Same(t, d.workers[0], w, "the turn keeps its worker across budgets")
+		}
+
+		require.Greater(t, starts[1], starts[0], "each budget records the turn's start again")
+		require.Greater(t, starts[2], starts[1], "each budget records the turn's start again")
+
+		require.Nil(t, pid.currentWorker())
+		require.Equal(t, dispatchIdle, pid.schedState.v.Load())
+		require.Zero(t, d.readyQueue.locals[0].length(), "the actor never went back on the ring")
+		require.Zero(t, d.readyQueue.globalLen())
+		require.True(t, pid.mailbox.IsEmpty())
+	})
+
+	t.Run("yields once an actor waits", func(t *testing.T) {
+		d := newDispatcher(2, 1)
+		pid := newDispatchTestPID(d)
+		pid.behaviorStack = newBehaviorStack()
+
+		waiting := NewMockSchedulable(1)
+		handled := 0
+		pid.behaviorStack.Push(func(*ReceiveContext) {
+			handled++
+			if handled == 2 {
+				// no worker of this unstarted dispatcher is parked, so the
+				// actor goes on the global queue, which every worker serves
+				d.schedule(waiting)
+			}
+		})
+
+		mailbox := (*embeddedMailbox)(pid)
+		for range 3 {
+			mailbox.put(context.Background(), nil, new(testpb.TestSend))
+		}
+
+		require.True(t, pid.schedState.TrySchedule())
+
+		pid.runTurn(d.workers[0])
+
+		require.Equal(t, 2, handled, "the turn ends at the first budget spent while an actor waits")
+		require.Nil(t, pid.currentWorker())
+		require.Equal(t, dispatchScheduled, pid.schedState.v.Load())
+		require.Equal(t, 1, d.readyQueue.locals[0].length(), "the yielded actor is on its worker's ring")
+		require.Equal(t, 1, d.readyQueue.globalLen())
+		require.False(t, pid.mailbox.IsEmpty())
+	})
 }
 
 // TestPIDWithheldTurnTakenBackRepublishesItsWorker verifies that a turn that
@@ -10433,6 +10517,49 @@ func TestInitPublishesActorStarted(t *testing.T) {
 	assert.NotContains(t, started, unobserved.Path().String())
 }
 
+// TestPipeToDeliversAnOrdinaryMessage verifies that the result of a piped
+// task reaches its receiver as a message that is not an Ask: it carries no
+// reply channel, so it takes none from the pool of the asks, and its context
+// is not cancelled, also when the pipe ran under a timeout, whose
+// cancellation ends with the pipe and not with the message.
+func TestPipeToDeliversAnOrdinaryMessage(t *testing.T) {
+	ctx := context.Background()
+	actorSystem, err := NewActorSystem("testSys", WithLogger(log.DiscardLogger))
+	require.NoError(t, err)
+	require.NoError(t, actorSystem.Start(ctx))
+	t.Cleanup(func() { _ = actorSystem.Stop(ctx) })
+
+	type delivery struct {
+		reply chan any
+		err   error
+	}
+
+	for name, opts := range map[string][]PipeOption{
+		"without a timeout": nil,
+		"under a timeout":   {WithTimeout(time.Minute)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			delivered := make(chan delivery, 1)
+			receiver := spawnReentrancyActor(t, actorSystem, ctx, "receiver-"+uuid.NewString(), func(rctx *ReceiveContext) {
+				if _, ok := rctx.Message().(*testpb.Reply); ok {
+					delivered <- delivery{reply: rctx.response, err: rctx.Context().Err()}
+				}
+			})
+			piper := spawnReentrancyActor(t, actorSystem, ctx, "piper-"+uuid.NewString(), func(*ReceiveContext) {})
+
+			require.NoError(t, piper.PipeTo(ctx, receiver, func() (any, error) { return new(testpb.Reply), nil }, opts...))
+
+			select {
+			case got := <-delivered:
+				require.Nil(t, got.reply, "a piped result is not an Ask and must carry no reply channel")
+				require.NoError(t, got.err, "the message must not arrive with a cancelled context")
+			case <-time.After(5 * time.Second):
+				t.Fatal("the piped result never arrived")
+			}
+		})
+	}
+}
+
 func TestAskReusesReplyChannels(t *testing.T) {
 	ctx := context.Background()
 	actorSystem, err := NewActorSystem("testSys", WithLogger(log.DiscardLogger))
@@ -10446,7 +10573,7 @@ func TestAskReusesReplyChannels(t *testing.T) {
 	require.NoError(t, err)
 
 	t.Run("a steady stream of asks allocates no reply channel", func(t *testing.T) {
-		// the first asks fill the pool shard; the measured ones reuse it
+		// the first asks put a channel in the pool; the measured ones reuse it
 		for range 10 {
 			_, err := asker.Ask(ctx, responder, new(testpb.TestReply), time.Second)
 			require.NoError(t, err)
@@ -10455,11 +10582,14 @@ func TestAskReusesReplyChannels(t *testing.T) {
 		// AllocsPerRun counts the whole process, so the responder's reply
 		// object is the one allocation left and the reply channel is none.
 		// Other goroutines of a large test run allocate in the same window,
-		// so the measurement is repeated and one clean sample is enough.
+		// and under the race detector a sync.Pool drops a share of what it
+		// is given, the reply channels and the ask timers included. So one
+		// ask is sampled many times and one clean sample is enough: an ask
+		// that never reused its channel would allocate one in every sample.
 		message := new(testpb.TestReply)
 		var allocs float64
-		for range 10 {
-			allocs = testing.AllocsPerRun(200, func() {
+		for range 100 {
+			allocs = testing.AllocsPerRun(1, func() {
 				_, err := asker.Ask(ctx, responder, message, time.Second)
 				require.NoError(t, err)
 			})

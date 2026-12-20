@@ -1360,7 +1360,7 @@ func (pid *PID) Ask(ctx context.Context, to *PID, message any, timeout time.Dura
 		// reply is in hand, the one reply guard is spent, and the timeout
 		// was stopped before it fired. Otherwise it is left to the GC.
 		if stopped {
-			putResponseChannel(to.ctxShard, responseCh)
+			putResponseChannel(responseCh)
 		}
 
 		return result, nil
@@ -2330,7 +2330,9 @@ func (pid *PID) doReceive(receiveCtx *ReceiveContext) {
 // mailbox messages (system messages always win), then either yields
 // back to Scheduled (and re-pushes onto the worker's local queue) or
 // transitions to Idle with a race-safe reclaim if a concurrent enqueue
-// slipped in.
+// slipped in. It yields only to an actor that is waiting for the worker:
+// with none waiting, the turn goes on with a new budget (see
+// worker.hasWaitingWork).
 //
 // turnWorker names w while the turn owns the actor and is cleared before every
 // release of ownership, so a send made by the next owner's turn never sees this
@@ -2341,52 +2343,68 @@ func (pid *PID) runTurn(w *worker) {
 	}
 
 	pid.turnWorker.Store(w)
-	now := time.Now()
-	w.beginTurn(now)
-	budget := w.dispatcher.throughput
-	for range budget {
-		// PostStart goes first at every message boundary, not only at the
-		// start of the turn: a restart can arm it while this turn is already
-		// running, and the messages still queued must not run ahead of it.
-		pid.runPendingPostStart(now)
 
-		if sysMsg := pid.systemQueue.pop(); sysMsg != nil {
-			pid.dispatchOne(sysMsg, now)
-			continue
-		}
+	for {
+		// The clock is read and the turn's start recorded once per budget,
+		// so the actor's last activity and the age of the run-next slot (see
+		// runnextStealAge) are measured per budget. now is declared here and
+		// not reassigned, and the budget is read in the loop statement and
+		// not kept in a variable: either one carried from a budget to the
+		// next costs every turn, the one-message turn included, a copy or a
+		// reload of it.
+		now := time.Now()
+		w.beginTurn(now)
 
-		// User messages wait while the actor cannot handle them: it is
-		// suspended, stopping or restarting, or a failure awaits a supervision
-		// decision. They stay queued for the incarnation that resumes, as in
-		// any actor model, instead of running on a failed or torn-down actor.
-		if !pid.handlesUserMessages() {
-			pid.turnWorker.Store(nil)
-			if pid.releaseWithheldTurn() {
-				return
+		for range w.dispatcher.throughput {
+			// PostStart goes first at every message boundary, not only at the
+			// start of the turn: a restart can arm it while this turn is already
+			// running, and the messages still queued must not run ahead of it.
+			pid.runPendingPostStart(now)
+
+			if sysMsg := pid.systemQueue.pop(); sysMsg != nil {
+				pid.dispatchOne(sysMsg, now)
+				continue
 			}
 
-			pid.turnWorker.Store(w)
-			continue
-		}
+			// User messages wait while the actor cannot handle them: it is
+			// suspended, stopping or restarting, or a failure awaits a supervision
+			// decision. They stay queued for the incarnation that resumes, as in
+			// any actor model, instead of running on a failed or torn-down actor.
+			if !pid.handlesUserMessages() {
+				pid.turnWorker.Store(nil)
+				if pid.releaseWithheldTurn() {
+					return
+				}
 
-		received := pid.mailbox.Dequeue()
-		if received == nil {
-			pid.turnWorker.Store(nil)
-			if pid.finishOrReclaim() {
-				return
+				pid.turnWorker.Store(w)
+				continue
 			}
 
-			pid.turnWorker.Store(w)
-			continue
+			received := pid.mailbox.Dequeue()
+			if received == nil {
+				pid.turnWorker.Store(nil)
+				if pid.finishOrReclaim() {
+					return
+				}
+
+				pid.turnWorker.Store(w)
+				continue
+			}
+
+			// the message has left the queue: it no longer counts towards
+			// actor.mailbox.size, which excludes the in-flight message.
+			if pid.metricsEnabled {
+				pid.mailboxDequeued.Add(1)
+			}
+
+			pid.dispatchOne(received, now)
 		}
 
-		// the message has left the queue: it no longer counts towards
-		// actor.mailbox.size, which excludes the in-flight message.
-		if pid.metricsEnabled {
-			pid.mailboxDequeued.Add(1)
+		// A spent budget ends the turn only when another actor is waiting for
+		// this worker; otherwise the turn goes on with a new one.
+		if w.hasWaitingWork() {
+			break
 		}
-
-		pid.dispatchOne(received, now)
 	}
 
 	pid.turnWorker.Store(nil)
@@ -3811,7 +3829,12 @@ func (pid *PID) handleCompletion(ctx context.Context, config *pipeConfig, comple
 		return
 	}
 
-	messageContext := newReceiveContext(ctx, pid, to, result)
+	// A piped result is an ordinary message, not an Ask: it is built as a
+	// Tell is, in a pooled context with no reply channel, and detached from
+	// the cancellation of ctx, which the timeout above cancels as this
+	// function returns, before the receiver handles the message.
+	messageContext := getContext(to.ctxShard)
+	messageContext.build(ctx, pid, to, result, true)
 	to.doReceive(messageContext)
 }
 

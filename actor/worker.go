@@ -52,9 +52,10 @@ func (w *worker) run() {
 
 // reschedule re-enqueues s onto this worker's local queue, spilling to
 // the global queue when the local ring is full. Called by schedulable
-// implementations after a yield on throughput exhaustion. The actor goes to
-// the back of the ring, not to the run-next slot, as a goroutine that used up
-// its time slice goes to the tail of its P's run queue.
+// implementations after a yield on throughput exhaustion, which happens only
+// while another actor is waiting for this worker (see hasWaitingWork). The
+// actor goes to the back of the ring, not to the run-next slot, as a goroutine
+// that used up its time slice goes to the tail of its P's run queue.
 //
 // An idle sibling is woken to steal it if none is already looking for work:
 // this worker may spend its next turn on an actor that blocks, and a parked
@@ -96,6 +97,27 @@ func (w *worker) handoffRunnext() {
 // run-next slot is measured from it (see runnextStealAge).
 func (w *worker) beginTurn(now time.Time) {
 	w.dispatcher.readyQueue.locals[w.id].turnStart.Store(int64(now.Sub(monotonicEpoch)))
+}
+
+// hasWaitingWork reports whether an actor is waiting for this worker: one in
+// its run-next slot or on its ring, which this worker runs next unless a
+// sibling steals it, or one on the global queue, which every worker serves. A
+// turn that has spent its budget reads it to tell whether it must yield.
+//
+// The budget exists so that one busy actor does not keep a worker from the
+// actors waiting for it. With none waiting, a yield would put the actor on
+// this worker's ring, wake a parked sibling to steal it, and take it straight
+// back: a round trip through the ring and a thread woken for nothing, every
+// budget. The turn then goes on with a new budget instead, which takes
+// nothing from any other actor.
+//
+// It takes no lock. It is meant for code running on this worker's goroutine:
+// only that goroutine fills the slot and the ring, so an empty reading of the
+// two stays true until the turn itself readies an actor.
+func (w *worker) hasWaitingWork() bool {
+	rq := w.dispatcher.readyQueue
+	local := rq.locals[w.id]
+	return local.runnextSet.Load() || local.sizeAtomic.Load() > 0 || rq.globalCount.Load() > 0
 }
 
 // queueLocal puts s on this worker's ring, spilling to the global queue when

@@ -674,6 +674,16 @@ func TestGrainPIDDeliverTimerTickMailboxFull(t *testing.T) {
 	require.NoError(t, pid.boundedMailbox.Enqueue(&GrainContext{}))
 	pid.deliverTimerTick(&grainTimerEntry{reference: "tick"})
 	require.EqualValues(t, 1, pid.boundedMailbox.Len())
+
+	// The dropped tick returns its acknowledgment channel, so a later drop
+	// reuses it and allocates nothing. The pool is per processor and may drop
+	// a channel at any time, so reuse is looked for over a run of drops.
+	pid.actorSystem = &actorSystem{logger: log.DiscardLogger}
+	entry := &grainTimerEntry{reference: "tick"}
+
+	require.Eventually(t, func() bool {
+		return testing.AllocsPerRun(1, func() { pid.deliverTimerTick(entry) }) == 0
+	}, time.Second, time.Millisecond, "a dropped tick must return its acknowledgment channel")
 }
 
 func TestGrainPIDReportTimerTickFailure(t *testing.T) {
@@ -713,15 +723,57 @@ func TestGrainPIDHandleTimerTickDrops(t *testing.T) {
 	// cancelled entry: the tick was in the mailbox when its timer was cancelled
 	cancelled := &grainTimerEntry{reference: "tick", message: "m"}
 	cancelled.cancelled.Store(true)
-	pid.handleTimerTick(tickContext(cancelled), time.Now())
+	cancelledContext := tickContext(cancelled)
+	pid.handleTimerTick(cancelledContext, time.Now())
 	require.Empty(t, grain.received)
+	require.Nil(t, cancelledContext.err, "a dropped tick must return its acknowledgment channel")
 
 	// inactive grain: the tick arrived while the grain deactivates
 	pid.activated.Store(false)
-	pid.handleTimerTick(tickContext(&grainTimerEntry{reference: "tick", message: "m"}), time.Now())
+	inactiveContext := tickContext(&grainTimerEntry{reference: "tick", message: "m"})
+	pid.handleTimerTick(inactiveContext, time.Now())
 	require.Empty(t, grain.received)
+	require.Nil(t, inactiveContext.err, "a dropped tick must return its acknowledgment channel")
 
 	require.Zero(t, pid.processedCount.Load())
+}
+
+// TestGrainPIDHandleTimerTickReturnsItsAckChannel verifies that a handled tick
+// gives its acknowledgment channel back to the pool, empty and detached from
+// the context, whether the handler succeeded, failed or reported nothing.
+func TestGrainPIDHandleTimerTickReturnsItsAckChannel(t *testing.T) {
+	failure := errors.New("boom")
+	outcomes := map[string]func(*GrainContext){
+		"success":  func(gctx *GrainContext) { gctx.NoErr() },
+		"failure":  func(gctx *GrainContext) { gctx.Err(failure) },
+		"no reply": func(*GrainContext) {},
+	}
+
+	for name, receive := range outcomes {
+		t.Run(name, func(t *testing.T) {
+			grain := &MockScriptedGrain{receive: receive}
+			pid := &grainPID{
+				grain:       grain,
+				identity:    newGrainIdentity(grain, "tick-channel"),
+				actorSystem: &actorSystem{logger: log.DiscardLogger},
+			}
+			pid.activated.Store(true)
+
+			entry := &grainTimerEntry{reference: "tick", message: "m"}
+			grainContext := getGrainContext(0)
+			grainContext.build(context.Background(), pid, nil, pid.getIdentity(), &grainTimerTick{entry: entry}, grainTell)
+			ack := grainContext.err
+
+			pid.handleTimerTick(grainContext, time.Now())
+
+			require.Nil(t, grainContext.err, "a handled tick must detach its acknowledgment channel")
+			require.Empty(t, ack, "the channel must go back to the pool empty")
+
+			// a context kept past its turn can no longer reach the channel
+			grainContext.Err(failure)
+			require.Empty(t, ack)
+		})
+	}
 }
 
 func TestGrainPIDHandleTimerTickActivityMarking(t *testing.T) {

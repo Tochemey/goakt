@@ -23,6 +23,8 @@
 package actor
 
 import (
+	"sync"
+
 	"github.com/tochemey/goakt/v4/internal/timer"
 )
 
@@ -35,36 +37,65 @@ var errorCh = make(chan chan error, channelPoolSize)
 
 var timers = timer.NewPool()
 
-// askReplyChannelPool recycles the reply channels of actor asks, in the
-// sharded ring the grain ask path uses (see grainReplyChannelPool). A ring
-// per shard keeps concurrent asks off a shared lock, and a channel is
+// askReplyChannels recycles the reply channels of actor asks. A channel is
 // returned only once its ask holds the reply and has stopped its timeout
 // before it fired, so a late reply or timeout can never reach the next
 // borrower; a reply is written at most once per channel because forwarding
 // hands the reply guard over with the channel (see
-// ReceiveContext.inheritReplyRoute). Together these answer why the actor
-// ask did not pool its channels before, and spare every steady-state Ask
-// the 128 bytes of a fresh channel.
-var askReplyChannelPool = newChannelPool[any]()
+// ReceiveContext.inheritReplyRoute). That spares every steady-state Ask the
+// 128 bytes of a fresh channel.
+var askReplyChannels channelPool[any]
 
 // emptyAnyCh is a pre-closed channel returned by BatchAsk for empty message slices.
 var emptyAnyCh = func() chan any { ch := make(chan any); close(ch); return ch }()
 
-// getResponseChannel returns a buffered (capacity 1) reply channel for one
-// synchronous actor request, from the shard of askReplyChannelPool that
-// shard names, the target actor's context-pool shard. An empty shard
-// allocates a fresh channel.
-func getResponseChannel(shard uint32) chan any {
-	return askReplyChannelPool.get(shard)
+// channelPool recycles the buffered capacity-1 channels on which a requester
+// waits for one value: the reply of an ask, or the acknowledgment of a grain
+// tell. T is the channel element type.
+//
+// It is a sync.Pool, as the ask timers are (see askTimers). The goroutine that
+// takes a channel is the one that returns it, which is what a per-processor
+// cache serves: requesters on different processors share nothing, and a lone
+// requester gets back the channel it just returned. The channels used to sit
+// in a ring per shard of the actor or grain asked, where every requester of
+// one target met: 64 goroutines asking one actor on 64 cores were 4% slower
+// than when each allocated its own channel, and 64 asking one grain a fifth
+// slower than with this pool.
+type channelPool[T any] struct {
+	pool sync.Pool
 }
 
-// putResponseChannel returns ch to the shard it was fetched from. Only an
-// Ask that has its reply in hand and has stopped its timeout before it fired
-// may return a channel (see PID.Ask): a channel a late reply or a late
-// timeout could still reach is abandoned to the garbage collector instead,
-// so no borrower ever reads a value meant for another request.
-func putResponseChannel(shard uint32, ch chan any) {
-	askReplyChannelPool.put(shard, ch)
+// get returns a channel an earlier requester returned, or a fresh one when
+// the pool has none for this processor.
+func (x *channelPool[T]) get() chan T {
+	if ch, ok := x.pool.Get().(chan T); ok {
+		return ch
+	}
+
+	return make(chan T, 1)
+}
+
+// put drains ch and returns it to the pool. A caller must not return a
+// channel that a late write could still reach: the next requester to take it
+// would read a value meant for another request.
+func (x *channelPool[T]) put(ch chan T) {
+	drainChannel(ch)
+	x.pool.Put(ch)
+}
+
+// getResponseChannel returns a buffered (capacity 1) reply channel for one
+// synchronous actor request.
+func getResponseChannel() chan any {
+	return askReplyChannels.get()
+}
+
+// putResponseChannel returns ch to the pool. Only an Ask that has its reply
+// in hand and has stopped its timeout before it fired may return a channel
+// (see PID.Ask): a channel a late reply or a late timeout could still reach
+// is abandoned to the garbage collector instead, so no borrower ever reads a
+// value meant for another request.
+func putResponseChannel(ch chan any) {
+	askReplyChannels.put(ch)
 }
 
 // getErrorChannel returns a buffered (capacity 1) error channel from

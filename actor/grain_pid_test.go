@@ -1488,32 +1488,61 @@ func TestGrainEnqueueEnvelopeResponseWithoutReentrancy(t *testing.T) {
 	require.False(t, pid.responses.Load().IsEmpty())
 }
 
-func TestGrainRunTurnBudgetExhaustionReschedules(t *testing.T) {
-	// A throughput of one forces the budget-exhaustion tail: the turn yields
-	// after the first message and the worker reschedules the grain for the
-	// second.
-	grain := &MockReentrantRecordingGrain{}
-	d := newDispatcher(1, 1)
-	d.start()
-	t.Cleanup(d.signalStop)
+// TestGrainRunTurnAtBudgetExhaustion verifies what a grain's turn does when
+// its budget is spent: with nothing waiting for its worker it keeps the grain
+// and goes on with a new budget, and it yields the grain to the worker's ring
+// when an actor or grain waits.
+func TestGrainRunTurnAtBudgetExhaustion(t *testing.T) {
+	// A throughput of one spends the budget on the first message.
+	setup := func(t *testing.T) (*dispatcher, *grainPID, *MockReentrantRecordingGrain) {
+		t.Helper()
 
-	pid := &grainPID{
-		grain:       grain,
-		actorSystem: &actorSystem{logger: log.DiscardLogger},
-		dispatcher:  d,
+		grain := &MockReentrantRecordingGrain{}
+		d := newDispatcher(2, 1)
+		t.Cleanup(d.signalStop)
+
+		pid := &grainPID{
+			grain:       grain,
+			actorSystem: &actorSystem{logger: log.DiscardLogger},
+			dispatcher:  d,
+		}
+		pid.attachMailbox(0)
+		pid.activated.Store(true)
+
+		ctx := context.Background()
+		identity := &GrainIdentity{kind: "TestKind", name: "TestID"}
+
+		for _, content := range []string{"first", "second"} {
+			require.NoError(t, pid.enqueueMessage(getGrainContext(0).build(ctx, pid, nil, identity, testpb.Reply_builder{Content: content}.Build(), grainTell)))
+		}
+
+		require.True(t, pid.schedState.TrySchedule())
+		return d, pid, grain
 	}
-	pid.attachMailbox(0)
-	pid.activated.Store(true)
 
-	ctx := context.Background()
-	identity := &GrainIdentity{kind: "TestKind", name: "TestID"}
+	t.Run("keeps the grain when nothing waits", func(t *testing.T) {
+		d, pid, grain := setup(t)
 
-	pid.receive(getGrainContext(0).build(ctx, pid, nil, identity, testpb.Reply_builder{Content: "first"}.Build(), grainTell))
-	pid.receive(getGrainContext(0).build(ctx, pid, nil, identity, testpb.Reply_builder{Content: "second"}.Build(), grainTell))
+		pid.runTurn(d.workers[0])
 
-	require.Eventually(t, func() bool {
-		return len(grain.recorded()) == 2
-	}, 2*time.Second, 10*time.Millisecond)
+		require.Len(t, grain.recorded(), 2, "one turn handles both messages, a budget of one at a time")
+		require.Equal(t, dispatchIdle, pid.schedState.v.Load())
+		require.Zero(t, d.readyQueue.locals[0].length(), "the grain never went back on the ring")
+		require.Zero(t, d.readyQueue.globalLen())
+	})
+
+	t.Run("yields when an actor waits", func(t *testing.T) {
+		d, pid, grain := setup(t)
+		waiting := NewMockSchedulable(1)
+		d.workers[0].reschedule(waiting)
+
+		pid.runTurn(d.workers[0])
+
+		require.Len(t, grain.recorded(), 1, "a budget of one handles one message")
+		require.Equal(t, dispatchScheduled, pid.schedState.v.Load())
+		require.Equal(t, 2, d.readyQueue.locals[0].length())
+		require.Same(t, waiting, d.readyQueue.locals[0].popFront().(*MockSchedulable), "the actor that waited runs first")
+	})
 }
 
 func TestGrainFinishOrReclaimResumesOnPendingWork(t *testing.T) {

@@ -15,7 +15,8 @@ Trade-offs driving the change:
 - **Goroutine count decoupled from actor count.** Systems with 100k actors no longer allocate 100k goroutine stacks.
   `runtime.NumGoroutine()` stabilises at `workerCount + O(1)`.
 - **Fairness by construction.** A per-turn throughput budget (configurable via `WithThroughputBudget`, default 32)
-  bounds how long one busy actor can hold a worker before yielding: peers aren't starved by a hot mailbox.
+  bounds how long one busy actor can hold a worker before yielding to a waiting peer: peers aren't starved by a hot
+  mailbox, and an actor with no peer waiting keeps its worker.
 - **Better CPU cache use.** When a worker processes several messages for the same actor back-to-back, the CPU keeps that
   actor's mailbox, state, and `Receive` code in its fast on-chip memory (CPU cache). Rotating to a different actor on
   every message would force the CPU to reload everything from main memory each time: measurably slower.
@@ -37,7 +38,7 @@ single-actor rate. `sync.Pool` is per-P and may drop everything on GC, which is 
 The pool is sharded by actor: each PID is assigned a home shard at spawn, and contexts for that actor are taken from and
 returned to that shard. Shard count tracks `GOMAXPROCS` so concurrently active actors _spread_ across rings; many actors
 still share a shard. Capacity is a memory cap, not a throughput cap: empty shards allocate, full shards drop for GC.
-Grains use a separate copy of the same ring (`grain_context_pool.go`) plus a sharded Tell-ack channel pool. See the maintainers' book for
+Grains use a separate copy of the same ring (`grain_context_pool.go`). The reply channels of asks and the acknowledgment channels of grain tells are kept per processor, not per shard. See the maintainers' book for
 [the actor ring](https://github.com/tochemey/goakt/blob/main/book/chapters/chap-08.md#the-pool) and [the grain pool](https://github.com/tochemey/goakt/blob/main/book/chapters/chap-14.md#145-the-context-pool).
 
 ## Why `any` instead of `proto.Message` (v4)?

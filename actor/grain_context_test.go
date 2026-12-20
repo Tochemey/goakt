@@ -719,6 +719,46 @@ func TestGrainEnvelopeReplyIsOneShot(t *testing.T) {
 	require.Zero(t, system.pendingAsks.Len())
 }
 
+// TestGrainTellAckIsOneShot verifies that a Tell is acknowledged once. Its
+// caller returns the acknowledgment channel to the pool as soon as the
+// acknowledgment is in hand, so a second one, from a handler that reports
+// success and then fails or panics, would be read by whichever Tell is handed
+// the channel next.
+func TestGrainTellAckIsOneShot(t *testing.T) {
+	t.Run("a failure after a success is dropped", func(t *testing.T) {
+		gctx := getGrainContext(0).build(context.Background(), nil, nil, nil, "probe", grainTell)
+		ack := gctx.err
+
+		gctx.NoErr()
+		require.NoError(t, <-ack)
+
+		gctx.Err(errors.New("late failure"))
+		require.Empty(t, ack, "a second acknowledgment must not reach the channel")
+	})
+
+	t.Run("a success after a failure is dropped", func(t *testing.T) {
+		failure := errors.New("failure")
+		gctx := getGrainContext(0).build(context.Background(), nil, nil, nil, "probe", grainTell)
+		ack := gctx.err
+
+		gctx.Err(failure)
+		require.ErrorIs(t, <-ack, failure)
+
+		gctx.NoErr()
+		require.Empty(t, ack, "a second acknowledgment must not reach the channel")
+	})
+
+	t.Run("the next message on the context is acknowledged again", func(t *testing.T) {
+		gctx := getGrainContext(0).build(context.Background(), nil, nil, nil, "first", grainTell)
+		gctx.NoErr()
+		require.NoError(t, <-gctx.err)
+
+		gctx.build(context.Background(), nil, nil, nil, "second", grainTell)
+		gctx.NoErr()
+		require.Len(t, gctx.err, 1)
+	})
+}
+
 func TestGrainCorrelationID(t *testing.T) {
 	system := newRequestTestSystem(t)
 	ctx := context.Background()

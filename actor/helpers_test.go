@@ -3593,6 +3593,90 @@ func startPostStartTestSystem(t *testing.T) ActorSystem {
 	return actorSystem
 }
 
+// newReceiveContext builds the context of an Ask from from to to, with a reply
+// channel of its own, for the tests that hand a handler a message directly.
+func newReceiveContext(ctx context.Context, from, to *PID, message any) *ReceiveContext {
+	rc := &ReceiveContext{
+		ctx:      ctx,
+		message:  message,
+		sender:   from,
+		response: getResponseChannel(),
+		self:     to,
+	}
+	rc.responseClosed.Store(false)
+	return rc
+}
+
+// requireAskRecyclesItsReplyChannel checks, for one way of asking an actor
+// from outside, the rule a reply channel is pooled under: an ask that got its
+// reply returns the channel, so a later ask is handed one that was used
+// before, and an ask that timed out abandons its channel, so no later ask is
+// handed it, since the late reply could still reach it.
+//
+// The actor records the reply channel of every ask it handles. The pool is
+// per processor and may drop a channel at any time, so reuse is looked for
+// over a run of asks and not from one ask to the next.
+func requireAskRecyclesItsReplyChannel(t *testing.T, sys ActorSystem, ask func(ctx context.Context, to *PID, message any, timeout time.Duration) (any, error)) {
+	t.Helper()
+
+	const asks = 50
+	ctx := context.Background()
+
+	var (
+		mu       sync.Mutex
+		recorded []chan any
+	)
+
+	record := func(rctx *ReceiveContext) {
+		mu.Lock()
+		recorded = append(recorded, rctx.response)
+		mu.Unlock()
+	}
+
+	channels := func() []chan any {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]chan any(nil), recorded...)
+	}
+
+	pid := spawnReentrancyActor(t, sys, ctx, "recycler-"+uuid.NewString(), func(rctx *ReceiveContext) {
+		switch rctx.Message().(type) {
+		case *testpb.TestReply:
+			record(rctx)
+			rctx.Response(new(testpb.Reply))
+		case *testpb.TestTimeout:
+			// never answered: the ask times out
+			record(rctx)
+		}
+	})
+
+	for range asks {
+		_, err := ask(ctx, pid, new(testpb.TestReply), time.Second)
+		require.NoError(t, err)
+	}
+
+	distinct := make(map[chan any]struct{})
+	for _, ch := range channels() {
+		distinct[ch] = struct{}{}
+	}
+
+	require.Less(t, len(distinct), asks, "an ask that got its reply must return its channel for a later ask")
+
+	reply, err := ask(ctx, pid, new(testpb.TestTimeout), 20*time.Millisecond)
+	require.ErrorIs(t, err, gerrors.ErrRequestTimeout)
+	require.Nil(t, reply)
+
+	abandoned := channels()[asks]
+	for range asks {
+		_, err := ask(ctx, pid, new(testpb.TestReply), time.Second)
+		require.NoError(t, err)
+	}
+
+	for _, ch := range channels()[asks+1:] {
+		require.NotEqual(t, abandoned, ch, "an ask that timed out must abandon its channel")
+	}
+}
+
 // singleProcessor runs the rest of the test on one processor and restores the
 // previous setting when the test ends.
 func singleProcessor(t *testing.T) {
