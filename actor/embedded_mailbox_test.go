@@ -25,7 +25,9 @@ package actor
 import (
 	"context"
 	"runtime"
+	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
@@ -859,4 +861,227 @@ func TestEmbeddedMailboxSteadyBacklogAllocatesNothing(t *testing.T) {
 
 	cycle() // links the segments the backlog needs
 	require.Zero(t, testing.AllocsPerRun(20, cycle))
+}
+
+// TestEmbeddedMailboxSegmentsBehind verifies that segments are numbered in the
+// order they are linked, a reused spare taking the next number, and that the
+// distance from the head to a linked segment counts the segments the consumer
+// has still to finish.
+func TestEmbeddedMailboxSegmentsBehind(t *testing.T) {
+	const segments = 4
+	// the first segment is small: this many messages link exactly segments
+	const total = mailboxFirstSegmentSlots + (segments-1)*mailboxSegmentSlots
+	mailbox := newEmbeddedMailbox()
+	for i := range total {
+		mailbox.put(context.Background(), nil, i)
+	}
+
+	var linked []*mailboxSegment
+	for segment := mailbox.mailboxHead.Load(); segment != nil; segment = segment.next.Load() {
+		linked = append(linked, segment)
+	}
+
+	require.Len(t, linked, segments)
+	for i, segment := range linked {
+		require.EqualValues(t, i, segment.sequence.Load())
+	}
+
+	tail := mailbox.mailboxTail.Load().sequence.Load()
+	require.EqualValues(t, segments-1, mailbox.segmentsBehind(tail), "the consumer has read nothing")
+
+	// the consumer finishes the first segment and starts the second
+	for i := range mailboxFirstSegmentSlots + 1 {
+		require.Equal(t, i, mailbox.Dequeue().Message())
+	}
+
+	require.EqualValues(t, segments-2, mailbox.segmentsBehind(tail))
+
+	for i := mailboxFirstSegmentSlots + 1; i < total; i++ {
+		require.Equal(t, i, mailbox.Dequeue().Message())
+	}
+
+	require.Nil(t, mailbox.Dequeue())
+	require.Zero(t, mailbox.segmentsBehind(tail), "the consumer reads the tail")
+
+	// the next link reuses the oldest spare, the first segment, and numbers it
+	// after the tail it follows
+	for i := range mailboxSegmentSlots + 1 {
+		mailbox.put(context.Background(), nil, i)
+	}
+
+	reused := mailbox.mailboxTail.Load()
+	require.Same(t, linked[0], reused)
+	require.EqualValues(t, segments, reused.sequence.Load())
+	require.EqualValues(t, 1, mailbox.segmentsBehind(reused.sequence.Load()))
+
+	// a consumer that has already passed the segment a producer linked reads
+	// as not behind
+	require.Negative(t, mailbox.segmentsBehind(tail-1))
+}
+
+// TestEmbeddedMailboxPausesPastTheSpares verifies that a producer gives up its
+// processor as it links a segment once the consumer is behind by more than
+// the spares cover, and not while they cover the backlog.
+//
+// On a single processor a goroutine started by the producer cannot run until
+// the producer gives the processor up, so whether it ran tells whether the
+// producer paused.
+func TestEmbeddedMailboxPausesPastTheSpares(t *testing.T) {
+	singleProcessor(t)
+
+	// a collection would also take the processor from the producer
+	previous := debug.SetGCPercent(-1)
+	t.Cleanup(func() { debug.SetGCPercent(previous) })
+
+	// the first segment is small: this many messages fill the segment numbered
+	// one less than mailboxYieldSegments, and one more links the segment at
+	// which the consumer, still on the first, is mailboxYieldSegments behind
+	const covered = mailboxFirstSegmentSlots + (mailboxYieldSegments-1)*mailboxSegmentSlots
+	// past links four segments from there on, so the producer pauses four
+	// times. One pause is not enough to see: on every 61st pass the Go
+	// scheduler reads its global queue first, where the goroutine that just
+	// gave up the processor waits, and resumes it before any other.
+	const past = covered + 1 + 3*mailboxSegmentSlots
+
+	paused := func(count int) bool {
+		mailbox := newEmbeddedMailbox()
+
+		var ran atomic.Bool
+		done := make(chan struct{})
+		go func() {
+			ran.Store(true)
+			close(done)
+		}()
+
+		for i := range count {
+			mailbox.put(context.Background(), nil, i)
+		}
+
+		yielded := ran.Load()
+		<-done
+		return yielded
+	}
+
+	t.Run("a producer pauses once the spares are linked", func(t *testing.T) {
+		require.True(t, paused(past))
+	})
+
+	t.Run("a producer does not pause while the spares cover the backlog", func(t *testing.T) {
+		// The scheduler may also take the processor from a producer that
+		// runs for long on a loaded machine, so the producer is given several
+		// runs and one clean run is enough.
+		clean := false
+		for range 10 {
+			if !paused(covered) {
+				clean = true
+				break
+			}
+		}
+
+		require.True(t, clean)
+	})
+}
+
+// TestEmbeddedMailboxSendersOutrunningTheActor verifies what holds when
+// senders fill more segments than the spares cover: no send waits for the
+// actor while it is blocked in a handler, and once it runs again, with the
+// senders still telling and pausing as they link, the actor handles one
+// message at a time, each sender's messages in the order sent, and every one
+// of them.
+func TestEmbeddedMailboxSendersOutrunningTheActor(t *testing.T) {
+	const senders = 4
+	const perPhase = (mailboxYieldSegments + 8) * mailboxSegmentSlots
+
+	sys, ctx := newReentrancySystem(t)
+
+	var (
+		inside     atomic.Int32
+		overlaps   atomic.Int32
+		outOfOrder atomic.Int32
+		handled    atomic.Int64
+	)
+
+	gate := make(chan struct{})
+	// next is written by the handler alone: a second handler running at the
+	// same time would also be a data race on it
+	next := make([]int, senders)
+
+	pid := spawnReentrancyActor(t, sys, ctx, "outrun", func(rctx *ReceiveContext) {
+		id, ok := rctx.Message().([2]int)
+		if !ok {
+			return
+		}
+
+		if inside.Add(1) != 1 {
+			overlaps.Add(1)
+		}
+
+		// the first message waits here until the first phase has been sent
+		<-gate
+
+		if next[id[0]] != id[1] {
+			outOfOrder.Add(1)
+		}
+
+		next[id[0]]++
+		inside.Add(-1)
+		handled.Add(1)
+	})
+
+	var failed atomic.Int32
+
+	// tell has every sender tell perPhase messages numbered from first, and
+	// returns a channel closed once all of them have returned
+	tell := func(first int) chan struct{} {
+		var wg sync.WaitGroup
+		wg.Add(senders)
+
+		for sender := range senders {
+			go func() {
+				defer wg.Done()
+
+				for i := first; i < first+perPhase; i++ {
+					if err := Tell(ctx, pid, [2]int{sender, i}); err != nil {
+						failed.Add(1)
+					}
+				}
+			}()
+		}
+
+		sent := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(sent)
+		}()
+
+		return sent
+	}
+
+	select {
+	case <-tell(0):
+	case <-time.After(10 * time.Second):
+		t.Fatal("a send waited for the blocked actor")
+	}
+
+	mailbox := (*embeddedMailbox)(pid)
+	tail := mailbox.mailboxTail.Load().sequence.Load()
+	require.GreaterOrEqual(t, mailbox.segmentsBehind(tail), int64(mailboxYieldSegments), "the senders must have linked past the spares")
+
+	// the actor runs again while the senders tell the second phase
+	close(gate)
+
+	select {
+	case <-tell(perPhase):
+	case <-time.After(10 * time.Second):
+		t.Fatal("a send waited for the actor")
+	}
+
+	require.Zero(t, failed.Load())
+	require.Eventually(t, func() bool {
+		return handled.Load() == 2*senders*perPhase
+	}, 10*time.Second, time.Millisecond)
+
+	require.Zero(t, overlaps.Load(), "the actor handled two messages at the same time")
+	require.Zero(t, outOfOrder.Load(), "a sender's messages were handled out of order")
+	require.True(t, pid.mailbox.IsEmpty())
 }

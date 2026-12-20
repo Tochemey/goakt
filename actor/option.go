@@ -449,6 +449,11 @@ func WithMetrics(opts ...MetricsOption) Option {
 // of messages a worker processes from a single actor before yielding control back
 // to the scheduler so that other ready actors can run.
 //
+// The budget bounds a turn only while another actor or grain is waiting for the
+// worker. With none waiting, a turn whose budget is spent goes on with a new
+// one instead of yielding and being taken straight back, so a hot actor on an
+// otherwise idle system pays no scheduling cost per budget.
+//
 // The default is 32, which favors fairness and predictable tail latency across
 // many actors. Raising the value amortizes per-turn scheduling overhead and keeps
 // CPU caches warm on hot actors, improving aggregate throughput at the cost of

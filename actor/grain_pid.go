@@ -524,30 +524,44 @@ func (pid *grainPID) mailboxEmpty() bool {
 // Cooperative scheduling replaces the per-burst goroutine model: a
 // worker drains the budget then rotates to a sibling, which caps the
 // blocking window any one grain can impose on its peers and amortises
-// scheduling cost across a batch of messages.
+// scheduling cost across a batch of messages. The turn yields only to an
+// actor or grain that is waiting for the worker: with none waiting, it goes
+// on with a new budget (see worker.hasWaitingWork).
 func (pid *grainPID) runTurn(w *worker) {
 	if !pid.schedState.TakeForProcessing() {
 		return
 	}
 
-	now := time.Now()
-	w.beginTurn(now)
-	budget := w.dispatcher.throughput
-	for range budget {
-		grainContext := pid.dequeueResponse()
+	for {
+		// The clock is read and the turn's start recorded once per budget;
+		// now is declared here and the budget read in the loop statement,
+		// neither carried from one budget to the next (see PID.runTurn).
+		now := time.Now()
+		w.beginTurn(now)
 
-		if grainContext == nil && !pid.paused() {
-			grainContext = pid.dequeueMessage()
-		}
+		for range w.dispatcher.throughput {
+			grainContext := pid.dequeueResponse()
 
-		if grainContext == nil {
-			if pid.finishOrReclaim() {
-				return
+			if grainContext == nil && !pid.paused() {
+				grainContext = pid.dequeueMessage()
 			}
-			continue
+
+			if grainContext == nil {
+				if pid.finishOrReclaim() {
+					return
+				}
+				continue
+			}
+			pid.dispatchOne(grainContext, now)
 		}
-		pid.dispatchOne(grainContext, now)
+
+		// A spent budget ends the turn only when another actor or grain is
+		// waiting for this worker; otherwise the turn goes on with a new one.
+		if w.hasWaitingWork() {
+			break
+		}
 	}
+
 	pid.schedState.YieldToScheduled()
 	w.reschedule(pid)
 }

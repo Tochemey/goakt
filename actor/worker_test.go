@@ -119,3 +119,49 @@ func TestWorkerHandoffRunnextMovesTheActorToTheRing(t *testing.T) {
 	require.False(t, d.readyQueue.locals[0].runnextSet.Load())
 	require.Equal(t, 1, d.readyQueue.locals[0].length())
 }
+
+// TestWorkerHasWaitingWork verifies that a worker sees an actor waiting in its
+// run-next slot, on its ring and on the global queue, and nothing else: an
+// actor on a sibling's ring is the sibling's to run.
+func TestWorkerHasWaitingWork(t *testing.T) {
+	t.Run("nothing waits", func(t *testing.T) {
+		d := newDispatcher(2, dispatcherThroughput)
+		t.Cleanup(d.signalStop)
+
+		require.False(t, d.workers[0].hasWaitingWork())
+	})
+
+	t.Run("an actor in the run-next slot", func(t *testing.T) {
+		d := newDispatcher(2, dispatcherThroughput)
+		t.Cleanup(d.signalStop)
+
+		d.workers[0].scheduleLocal(NewMockSchedulable(1))
+		require.True(t, d.workers[0].hasWaitingWork())
+	})
+
+	t.Run("an actor on the ring", func(t *testing.T) {
+		d := newDispatcher(2, dispatcherThroughput)
+		t.Cleanup(d.signalStop)
+
+		d.workers[0].reschedule(NewMockSchedulable(1))
+		require.True(t, d.workers[0].hasWaitingWork())
+	})
+
+	t.Run("an actor on the global queue", func(t *testing.T) {
+		d := newDispatcher(2, dispatcherThroughput)
+		t.Cleanup(d.signalStop)
+
+		d.schedule(NewMockSchedulable(1))
+		require.Equal(t, 1, d.readyQueue.globalLen())
+		require.True(t, d.workers[0].hasWaitingWork())
+		require.True(t, d.workers[1].hasWaitingWork())
+	})
+
+	t.Run("an actor on a sibling's ring", func(t *testing.T) {
+		d := newDispatcher(2, dispatcherThroughput)
+		t.Cleanup(d.signalStop)
+
+		d.workers[1].reschedule(NewMockSchedulable(1))
+		require.False(t, d.workers[0].hasWaitingWork())
+	})
+}

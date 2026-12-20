@@ -148,16 +148,18 @@ A grain is the dispatcher's second kind of `schedulable` ([Chapter 7, §7.1](cha
 **The turn.** A worker that takes the grain calls `runTurn` (`grainPID.runTurn` in `actor/grain_pid.go`):
 
 1. Claim the grain with `TakeForProcessing`; a worker that loses returns at once.
-2. Read the clock once. Every message of the turn that counts as activity records that instant.
-3. For at most the dispatcher's throughput budget (32 by default, `dispatcherThroughput` in `actor/dispatcher.go`): take a reply from the response queue if there is one; otherwise, unless the grain is paused, take a user message; with nothing to take, call `finishOrReclaim`, which either ends the turn or reclaims the grain and goes round again; otherwise dispatch the message.
-4. When the budget is spent, move back to `Scheduled` and push the grain onto the worker's own local ring with `worker.reschedule`, or onto the global ring when the local one is full (`actor/worker.go`; `readyQueue.pushLocal` in `actor/ready_queue.go`).
+2. Read the clock once per budget. Every message of that budget that counts as activity records that instant.
+3. For the dispatcher's throughput budget (32 by default, `dispatcherThroughput` in `actor/dispatcher.go`): take a reply from the response queue if there is one; otherwise, unless the grain is paused, take a user message; with nothing to take, call `finishOrReclaim`, which either ends the turn or reclaims the grain and goes round again; otherwise dispatch the message.
+4. When the budget is spent, ask the worker whether an actor or grain waits for it (`worker.hasWaitingWork` in `actor/worker.go`; [Chapter 7, §7.3](chap-07.md#73-one-turn)). If none does, go back to step 2 with a new budget. Otherwise move back to `Scheduled` and push the grain onto the worker's own local ring with `worker.reschedule`, or onto the global ring when the local one is full (`actor/worker.go`; `readyQueue.pushLocal` in `actor/ready_queue.go`).
 
 ```mermaid
 flowchart TD
     A["runTurn: TakeForProcessing"] -->|lost| Z["return"]
-    A -->|won| B["read the clock once"]
+    A -->|won| B["read the clock"]
     B --> C{"budget left?"}
-    C -->|no| D["YieldToScheduled, worker.reschedule"]
+    C -->|no| W{"an actor or grain waiting for the worker?"}
+    W -->|yes| D["YieldToScheduled, worker.reschedule"]
+    W -->|no| B
     C -->|yes| E{"reply queued?"}
     E -->|yes| H["dispatchOne"]
     E -->|no| F{"paused?"}
@@ -543,7 +545,7 @@ A node refusal, such as a stopping node refusing to activate the grain or to run
 | A one-way message on the embedded mailbox is stored as values and dispatched in the turn context, refused with `ErrDead` by an inactive grain, and the turn context is rebuilt only when a handler turned it into something else | `TestGrainReceiveOneWay` in `actor/grain_pid_test.go`; `TestGrainContextReuseOneWay` in `actor/grain_context_test.go`; `TestEmbeddedGrainMailboxDefaultGrainUsesIt` in `actor/embedded_grain_mailbox_test.go` |
 | The bounded mailbox returns `ErrMailboxFull`, never overshoots under concurrent producers, and takes a system message past its capacity; a capacity of zero or less is unbounded | `TestGrainMailboxBounded_FullReturnsError`, `TestGrainMailboxBounded_DoesNotOvershootCapacity_Concurrent`, `TestGrainMailboxBounded_EnqueueSystemGoesPastCapacity` and `TestGrainMailboxCapacityZeroOrNegative_IsUnbounded` in `actor/grain_mailbox_test.go` |
 | A dequeued context is reset when the next one is dequeued, and the grain returns to `Idle` | `TestGrainPIDProcessReleasesContexts` in `actor/grain_test.go` |
-| A turn that spends its budget reschedules the grain; a turn that finds work after its reset reclaims the grain | `TestGrainRunTurnBudgetExhaustionReschedules` and `TestGrainFinishOrReclaimResumesOnPendingWork` in `actor/grain_pid_test.go` |
+| A turn that spends its budget keeps the grain while nothing waits for its worker and reschedules it once an actor or grain waits; a turn that finds work after its reset reclaims the grain | `TestGrainRunTurnAtBudgetExhaustion` and `TestGrainFinishOrReclaimResumesOnPendingWork` in `actor/grain_pid_test.go` |
 | An expired ask never reaches `OnReceive` and is answered with `ErrRequestTimeout`, on the channel path and the envelope path | `TestGrainSkipsAnAskWhoseSenderStoppedWaiting` and `TestGrainAnswersAnExpiredAskWithARequestTimeout` in `actor/grain_pid_test.go` |
 | The handler's context of an ask carries the deadline and ends with the turn; a tell carries none | `TestAskGrain_HandlerContextEndsWithTheAsk` in `actor/grain_engine_test.go`; `TestGrainContextCarriesTheAskDeadline` in `actor/grain_context_test.go` |
 | On the ask path the first reply wins, a failure is wrapped, and an error-typed payload stays a payload | `TestGrainContextAskReplyRouting` in `actor/grain_context_test.go` |

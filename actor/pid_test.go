@@ -10182,9 +10182,10 @@ func TestPIDTurnPublishesItsWorker(t *testing.T) {
 }
 
 // TestPIDYieldClearsTurnWorker verifies that a turn that spends its budget
-// clears its worker before it yields the actor, so a send made by the next
-// owner's turn never schedules on this worker, and that the yielded actor goes
-// back on this worker's own ring.
+// while another actor waits for its worker clears its worker before it yields
+// the actor, so a send made by the next owner's turn never schedules on this
+// worker, and that the yielded actor goes back on this worker's own ring,
+// behind the one that waited.
 func TestPIDYieldClearsTurnWorker(t *testing.T) {
 	d := newDispatcher(2, 1)
 	pid := newDispatchTestPID(d)
@@ -10202,14 +10203,97 @@ func TestPIDYieldClearsTurnWorker(t *testing.T) {
 	mailbox.put(context.Background(), nil, new(testpb.TestSend))
 	require.True(t, pid.schedState.TrySchedule())
 
+	waiting := NewMockSchedulable(1)
+	d.workers[0].reschedule(waiting)
+
 	pid.runTurn(d.workers[0])
 
 	require.Equal(t, 1, handled, "a budget of one handles one message")
 	require.Same(t, d.workers[0], during, "the handler must see its turn's worker")
 	require.Nil(t, pid.currentWorker(), "the worker must be cleared before the yield")
 	require.Equal(t, dispatchScheduled, pid.schedState.v.Load())
-	require.Equal(t, 1, d.readyQueue.locals[0].length())
+	require.Equal(t, 2, d.readyQueue.locals[0].length())
+	require.Same(t, waiting, d.readyQueue.locals[0].popFront().(*MockSchedulable), "the actor that waited runs first")
 	require.False(t, pid.mailbox.IsEmpty())
+}
+
+// TestPIDTurnAtBudgetExhaustion verifies what a turn does when its budget is
+// spent: with no actor waiting for its worker it keeps the actor and goes on
+// with a new budget, and it yields as soon as one waits.
+func TestPIDTurnAtBudgetExhaustion(t *testing.T) {
+	t.Run("keeps the actor when nothing waits", func(t *testing.T) {
+		d := newDispatcher(2, 1)
+		pid := newDispatchTestPID(d)
+		pid.behaviorStack = newBehaviorStack()
+
+		var (
+			workers []*worker
+			starts  []int64
+		)
+
+		pid.behaviorStack.Push(func(rctx *ReceiveContext) {
+			workers = append(workers, rctx.Self().currentWorker())
+			starts = append(starts, d.readyQueue.locals[0].turnStart.Load())
+			// the next budget must start measurably later
+			pause.For(time.Millisecond)
+		})
+
+		mailbox := (*embeddedMailbox)(pid)
+		for range 3 {
+			mailbox.put(context.Background(), nil, new(testpb.TestSend))
+		}
+
+		require.True(t, pid.schedState.TrySchedule())
+
+		pid.runTurn(d.workers[0])
+
+		require.Len(t, workers, 3, "one turn handles every message, a budget of one at a time")
+		for _, w := range workers {
+			require.Same(t, d.workers[0], w, "the turn keeps its worker across budgets")
+		}
+
+		require.Greater(t, starts[1], starts[0], "each budget records the turn's start again")
+		require.Greater(t, starts[2], starts[1], "each budget records the turn's start again")
+
+		require.Nil(t, pid.currentWorker())
+		require.Equal(t, dispatchIdle, pid.schedState.v.Load())
+		require.Zero(t, d.readyQueue.locals[0].length(), "the actor never went back on the ring")
+		require.Zero(t, d.readyQueue.globalLen())
+		require.True(t, pid.mailbox.IsEmpty())
+	})
+
+	t.Run("yields once an actor waits", func(t *testing.T) {
+		d := newDispatcher(2, 1)
+		pid := newDispatchTestPID(d)
+		pid.behaviorStack = newBehaviorStack()
+
+		waiting := NewMockSchedulable(1)
+		handled := 0
+		pid.behaviorStack.Push(func(*ReceiveContext) {
+			handled++
+			if handled == 2 {
+				// no worker of this unstarted dispatcher is parked, so the
+				// actor goes on the global queue, which every worker serves
+				d.schedule(waiting)
+			}
+		})
+
+		mailbox := (*embeddedMailbox)(pid)
+		for range 3 {
+			mailbox.put(context.Background(), nil, new(testpb.TestSend))
+		}
+
+		require.True(t, pid.schedState.TrySchedule())
+
+		pid.runTurn(d.workers[0])
+
+		require.Equal(t, 2, handled, "the turn ends at the first budget spent while an actor waits")
+		require.Nil(t, pid.currentWorker())
+		require.Equal(t, dispatchScheduled, pid.schedState.v.Load())
+		require.Equal(t, 1, d.readyQueue.locals[0].length(), "the yielded actor is on its worker's ring")
+		require.Equal(t, 1, d.readyQueue.globalLen())
+		require.False(t, pid.mailbox.IsEmpty())
+	})
 }
 
 // TestPIDWithheldTurnTakenBackRepublishesItsWorker verifies that a turn that

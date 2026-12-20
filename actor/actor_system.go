@@ -2765,12 +2765,21 @@ func (x *actorSystem) handleRemoteAsk(ctx context.Context, to *PID, message any,
 	// or wait for the context to be done
 	select {
 	case response = <-responseCh:
-		timeoutTimer.stop()
+		stopped := timeoutTimer.stop()
 		if _, timedOut := response.(askTimedOut); timedOut {
 			err = gerrors.ErrRequestTimeout
 			to.handleReceivedErrorWithMessage(noSender, message, err)
 			return nil, err
 		}
+
+		// The channel is reused only when nothing else can reach it, as in
+		// PID.Ask: the reply is in hand, the one reply guard is spent, and
+		// the timeout was stopped before it fired. Otherwise it is left to
+		// the GC.
+		if stopped {
+			putResponseChannel(to.ctxShard, responseCh)
+		}
+
 		return
 	case <-ctx.Done():
 		timeoutTimer.stop()

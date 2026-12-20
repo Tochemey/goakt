@@ -586,6 +586,80 @@ func TestAsk(t *testing.T) {
 	})
 }
 
+// TestAskReturnsItsReplyChannel verifies that an Ask from outside an actor
+// gives its reply channel back to the target's pool shard once the reply is in
+// hand, so the next ask reuses it, and abandons the channel when it times out,
+// since a late reply could still reach it.
+func TestAskReturnsItsReplyChannel(t *testing.T) {
+	ctx := context.Background()
+	sys, err := NewActorSystem("testSys", WithLogger(log.DiscardLogger))
+	require.NoError(t, err)
+	require.NoError(t, sys.Start(ctx))
+	t.Cleanup(func() { _ = sys.Stop(ctx) })
+
+	t.Run("a reply returns the channel to the actor's shard", func(t *testing.T) {
+		pid, err := sys.Spawn(ctx, "responder", NewMockActor())
+		require.NoError(t, err)
+
+		shard := pid.ctxShard
+		drainGrainChannelShard(askReplyChannelPool, shard)
+
+		reply, err := Ask(ctx, pid, new(testpb.TestReply), time.Second)
+		require.NoError(t, err)
+		require.Equal(t, "received message", reply.(*testpb.Reply).GetContent())
+
+		pooled := askReplyChannelPool.shards[shard&askReplyChannelPool.mask].pop()
+		require.NotNil(t, pooled, "a completed ask must return its reply channel")
+		require.Empty(t, pooled, "a pooled channel holds no reply")
+	})
+
+	t.Run("a steady stream of asks allocates no reply channel", func(t *testing.T) {
+		pid, err := sys.Spawn(ctx, "steady", NewMockActor())
+		require.NoError(t, err)
+
+		// the first asks fill the pool shard; the measured ones reuse it
+		for range 10 {
+			_, err := Ask(ctx, pid, new(testpb.TestReply), time.Second)
+			require.NoError(t, err)
+		}
+
+		// AllocsPerRun counts the whole process, so the responder's reply
+		// object is the one allocation left and the reply channel is none.
+		// Other goroutines of a large test run allocate in the same window,
+		// so the measurement is repeated and one clean sample is enough.
+		message := new(testpb.TestReply)
+		var allocs float64
+		for range 10 {
+			allocs = testing.AllocsPerRun(200, func() {
+				_, err := Ask(ctx, pid, message, time.Second)
+				require.NoError(t, err)
+			})
+
+			if allocs <= 1 {
+				break
+			}
+		}
+
+		assert.LessOrEqual(t, allocs, 1.0)
+	})
+
+	t.Run("a timed-out ask abandons its channel", func(t *testing.T) {
+		// MockActor stalls on TestTimeout and never replies
+		pid, err := sys.Spawn(ctx, "slow", NewMockActor())
+		require.NoError(t, err)
+
+		shard := pid.ctxShard
+		drainGrainChannelShard(askReplyChannelPool, shard)
+
+		reply, err := Ask(ctx, pid, new(testpb.TestTimeout), 20*time.Millisecond)
+		require.ErrorIs(t, err, errors.ErrRequestTimeout)
+		require.Nil(t, reply)
+
+		pooled := askReplyChannelPool.shards[shard&askReplyChannelPool.mask].pop()
+		require.Nil(t, pooled, "a timed-out ask must abandon its reply channel")
+	})
+}
+
 // TestAsk_DecodesARemoteReplyOfAnotherSerializer asks an actor from the other
 // nodes of a three-node cluster with a CBOR request it answers with a proto
 // reply, and with a proto request it answers with a CBOR reply: each reply
