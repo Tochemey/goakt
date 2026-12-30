@@ -1549,6 +1549,61 @@ func newDispatchTestPID(d *dispatcher) *PID {
 	return pid
 }
 
+// newCustomMailboxTestPID is newDispatchTestPID for an actor whose spawn option
+// supplied mailbox.
+func newCustomMailboxTestPID(pool *dispatcher, mailbox Mailbox) *PID {
+	pid := &PID{mailbox: mailbox, dispatcher: pool}
+	pid.setState(runningState, true)
+	return pid
+}
+
+// requireHandOffBeforeWaiting runs send, which delivers from a turn on pool's
+// first worker into the full mailbox, and requires that the send hands the actor
+// in that worker's run-next slot off while it waits for room. It then takes one
+// message out and returns a channel that is closed when send returns. The
+// dispatcher must not be started, so that nothing but the send moves the actor
+// out of the slot.
+func requireHandOffBeforeWaiting(t *testing.T, pool *dispatcher, mailbox *BoundedMailbox, send func()) <-chan struct{} {
+	t.Helper()
+	local := pool.readyQueue.locals[0]
+	pool.workers[0].scheduleLocal(NewMockSchedulable(1))
+
+	returned := make(chan struct{})
+
+	go func() {
+		defer close(returned)
+		send()
+	}()
+
+	require.Eventually(t, func() bool { return local.length() == 1 }, time.Second, time.Millisecond,
+		"the actor must leave the run-next slot while the send waits for room")
+	require.False(t, local.runnextSet.Load())
+	require.EqualValues(t, 2, mailbox.Len(), "the send must still be waiting")
+
+	require.NotNil(t, mailbox.Dequeue())
+	return returned
+}
+
+// requireReturns fails the test when returned is not closed in time.
+func requireReturns(t *testing.T, returned <-chan struct{}) {
+	t.Helper()
+
+	select {
+	case <-returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the send must complete once the mailbox has room")
+	}
+}
+
+// newFullBoundedMailbox returns a BoundedMailbox of two messages, both taken.
+func newFullBoundedMailbox(t *testing.T) *BoundedMailbox {
+	t.Helper()
+	mailbox := NewBoundedMailbox(2)
+	require.NoError(t, mailbox.Enqueue(&ReceiveContext{}))
+	require.NoError(t, mailbox.Enqueue(&ReceiveContext{}))
+	return mailbox
+}
+
 // embeddedMailboxGeneration returns the reuse generation of segment.
 func embeddedMailboxGeneration(segment *mailboxSegment) uint64 {
 	return cursorGeneration(segment.cursor.Load())

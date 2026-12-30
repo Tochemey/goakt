@@ -130,11 +130,15 @@ func Tell(ctx context.Context, to *PID, message any) error {
 		return err
 	}
 
-	if to.embedded != nil && to.putValue(ctx, from, decoded, nil) {
+	if to.embedded != nil {
+		if to.putValue(ctx, from, decoded, nil) {
+			return nil
+		}
+	} else if bounded, ok := to.mailbox.(*BoundedMailbox); ok && to.putBounded(ctx, bounded, from, decoded, nil) {
 		return nil
 	}
 
-	to.doReceive(toReceiveContext(ctx, from, to, decoded, true))
+	to.deliver(toReceiveContext(ctx, from, to, decoded, true), nil, true)
 	return nil
 }
 

@@ -67,7 +67,9 @@ Without `WithMailbox`, the actor uses the default mailbox, a lock-free FIFO queu
 - **`BoundedMailbox`** has a fixed capacity and applies blocking backpressure to local senders: when full, `Enqueue`
   blocks the producer until space frees. A message that arrives over remoting is never blocked: when the mailbox is
   full it is refused with `ErrMailboxFull` and routed to the dead-letter stream, because its producer is the
-  connection's inbound dispatcher and blocking it would stall every receiver sharing the connection.
+  connection's inbound dispatcher and blocking it would stall every receiver sharing the connection. Its capacity is
+  rounded up to the next power of two, with a minimum of two. The memory for the whole capacity, 64 bytes per message,
+  is allocated when the mailbox is created, and a `Tell` between local actors then allocates nothing.
 - **`NonBlockingBoundedMailbox`** has a fixed capacity and never blocks. Its capacity is rounded up to the next power of
   two. When full, `Enqueue` returns `ErrMailboxFull` and the runtime routes the excess message to the dead-letter
   stream.

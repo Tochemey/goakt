@@ -3,7 +3,6 @@ module github.com/tochemey/goakt/v4
 go 1.27.0
 
 require (
-	github.com/Workiva/go-datastructures v1.1.8
 	github.com/andybalholm/brotli v1.3.0
 	github.com/bytedance/sonic v1.16.0
 	github.com/cenkalti/backoff/v7 v7.1.5

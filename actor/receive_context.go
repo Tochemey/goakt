@@ -667,7 +667,7 @@ func (rctx *ReceiveContext) Forward(to *PID) {
 	receiveContext := getContext(to.ctxShard)
 	receiveContext.build(ctx, sender, to, message, true)
 	receiveContext.inheritReplyRoute(rctx)
-	to.doReceive(receiveContext)
+	to.deliver(receiveContext, rctx.self.currentWorker(), false)
 }
 
 // ForwardTo forwards the current message to a named actor, preserving the original sender.

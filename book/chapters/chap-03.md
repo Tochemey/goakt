@@ -254,7 +254,7 @@ flowchart TD
     CR --> S12["12 deferred: unregister metrics, reset, signal dispatchers, flush logger"]
 ```
 
-1. **Mark the system as shutting down** (`actorSystem.shutdown` in `actor/actor_system.go`). From this point `PID.doReceive` refuses every non-system message with `ErrSystemShuttingDown` (`actor/pid.go`), so no new user work enters any mailbox.
+1. **Mark the system as shutting down** (`actorSystem.shutdown` in `actor/actor_system.go`). From this point `PID.deliver` refuses every non-system message with `ErrSystemShuttingDown` (`actor/pid.go`), so no new user work enters any mailbox.
 2. **Stop background loops** with the caller's context: eviction ([Chapter 10, §10.7](chap-10.md#107-system-eviction)), passivation manager, scheduler ([Chapter 11, §11.1](chap-11.md#111-the-scheduler)) (`actorSystem.shutdown` in `actor/actor_system.go`).
 3. **Snapshot the local user actors** (`actorSystem.localActors` in `actor/actor_system.go`). Reserved-name actors are excluded. The cluster leave in step 11 uses this list to withdraw their registry records.
 4. **Bound the rest by `shutdownTimeout`** (`actorSystem.shutdown` in `actor/actor_system.go`). Step 2 is not covered by this bound.

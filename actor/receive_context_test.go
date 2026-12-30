@@ -3652,3 +3652,19 @@ func TestInheritReplyRouteMovesTheReplyGuard(t *testing.T) {
 		require.False(t, to.responseClosed.Load())
 	})
 }
+
+// TestReceiveContextForwardHandsOffBeforeWaitingForRoom verifies that a Forward
+// into a full BoundedMailbox hands the actor the turn readied to another worker
+// before it waits for room.
+func TestReceiveContextForwardHandsOffBeforeWaitingForRoom(t *testing.T) {
+	pool := newDispatcher(2, dispatcherThroughput)
+	t.Cleanup(pool.signalStop)
+	mailbox := newFullBoundedMailbox(t)
+	recipient := newCustomMailboxTestPID(pool, mailbox)
+	forwarder := newDispatchTestPID(pool)
+	forwarder.turnWorker.Store(pool.workers[0])
+	received := &ReceiveContext{self: forwarder, sender: &PID{}, message: new(testpb.TestSend)}
+
+	requireReturns(t, requireHandOffBeforeWaiting(t, pool, mailbox, func() { received.Forward(recipient) }))
+	require.NoError(t, received.getError())
+}

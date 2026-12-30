@@ -193,9 +193,9 @@ The repository is organised by package. `actor` holds almost half of the hand-wr
 
 ```mermaid
 flowchart TD
-    Send["Tell / Ask"] --> Fast{"Tell, default mailbox,<br/>ordinary message?"}
+    Send["Tell / Ask"] --> Fast{"Tell, default or bounded mailbox,<br/>ordinary message?"}
     Fast -->|"yes"| Put["PID.putValue stores the message<br/>in a mailbox slot"]
-    Fast -->|"no"| DoReceive["PID.doReceive<br/>(pooled ReceiveContext)"]
+    Fast -->|"no"| DoReceive["PID.enqueue<br/>(pooled ReceiveContext)"]
     DoReceive --> Control{"control message?"}
     Control -->|"yes"| SysQueue["system queue"]
     Control -->|"no"| Mailbox["mailbox"]
@@ -206,7 +206,7 @@ flowchart TD
     Turn --> Receive["Receive"]
 ```
 
-A local `Tell` on the default mailbox stores into a slot with `PID.putValue`; every other send, including `Ask`, goes through `PID.doReceive` and a pooled `ReceiveContext`. The producer that wins `Idle → Scheduled` enqueues the actor; a worker runs one turn (control messages first, then user messages, up to the throughput budget). An `Ask` carries a deadline; a turn skips an `Ask` whose sender stopped waiting. Failures in `Receive` leave the turn for supervision.
+A local `Tell` on the default mailbox or a `BoundedMailbox` stores into a slot with `PID.putValue` or `PID.putBounded`; every other send takes a pooled `ReceiveContext` and goes through `PID.deliver`. The producer that wins `Idle → Scheduled` enqueues the actor; a worker runs one turn (control messages first, then user messages, up to the throughput budget). An `Ask` carries a deadline; a turn skips an `Ask` whose sender stopped waiting. Failures in `Receive` leave the turn for supervision.
 
 Detail: [Chapter 1, "How a message reaches `Receive`"](chapters/chap-01.md#how-a-message-reaches-receive), [Chapter 5, §5.2–§5.3](chapters/chap-05.md#52-what-a-message-carries), [Chapter 6, §6.2](chapters/chap-06.md#62-the-default-mailbox), [Chapter 7, §7.2–§7.6](chapters/chap-07.md#72-the-dispatch-state), [Chapter 9](chapters/chap-09.md).
 

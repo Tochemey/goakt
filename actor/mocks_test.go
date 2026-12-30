@@ -134,6 +134,19 @@ var postStartCount = atomic.NewInt32(0)
 // activationProbePtr holds the probe MockActivationProbeGrain reports its activations to.
 var activationProbePtr syncatomic.Pointer[activationProbe]
 
+// MockCountingMailbox wraps a BoundedMailbox, as a user's own mailbox may, and
+// counts the messages its Enqueue takes.
+type MockCountingMailbox struct {
+	*BoundedMailbox
+	enqueued int
+}
+
+// Enqueue counts msg and passes it on.
+func (x *MockCountingMailbox) Enqueue(msg *ReceiveContext) error {
+	x.enqueued++
+	return x.BoundedMailbox.Enqueue(msg)
+}
+
 // MockNoopActor provides no-op PreStart and PostStop hooks for mocks that only define Receive.
 type MockNoopActor struct{}
 

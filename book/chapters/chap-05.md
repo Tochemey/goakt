@@ -37,7 +37,7 @@ Asynchronous requests with continuations (`ctx.Request`) belong with reentrancy,
 | PID methods | `pid.Tell(ctx, to, msg)`, `pid.Ask(...)`, `pid.SendAsync(ctx, name, msg)` | `pid` | returned `error` |
 | ReceiveContext methods, inside `Receive` ([Chapter 8, §8.2](chap-08.md#82-what-a-handler-can-do)) | `ctx.Tell(to, msg)`, `ctx.Ask(...)`, `ctx.Forward(to)` | the current actor, except `ctx.Forward`, which keeps the original sender ([§5.5](#55-forwarding)) | **ctx.Err**, which goes to supervision ([§5.6](#56-sending-from-inside-receive-errors-become-supervision)) |
 
-The ReceiveContext methods wrap the PID methods. Each one first derives a context with `context.WithoutCancel` from the handler's context (`ReceiveContext.withoutCancel` in `actor/receive_context.go`), so a send started in a handler is not cut short when the turn ends. That drops the handler context's deadline as well as its cancellation. `ctx.Tell` and `ctx.BatchTell` call the internal forms `PID.tell` and `PID.batchTell` in `actor/pid.go`, which also name the worker running the turn. A recipient on the default mailbox that is idle is then scheduled on that worker's own queue ([Chapter 7, §7.5](chap-07.md#75-the-ready-queue); `PID.putValue` and `PID.scheduleFrom`). Any other delivery goes through `PID.doReceive`.
+The ReceiveContext methods wrap the PID methods. Each one first derives a context with `context.WithoutCancel` from the handler's context (`ReceiveContext.withoutCancel` in `actor/receive_context.go`), so a send started in a handler is not cut short when the turn ends. That drops the handler context's deadline as well as its cancellation. `ctx.Tell` and `ctx.BatchTell` call the internal forms `PID.tell` and `PID.batchTell` in `actor/pid.go`, which also name the worker running the turn. An idle recipient is then scheduled on that worker's own queue, whatever its mailbox ([Chapter 7, §7.5](chap-07.md#75-the-ready-queue); `PID.putValue` for the default mailbox, `PID.putBounded` for a `BoundedMailbox` and `PID.deliver` for any other, then `PID.scheduleFrom`). For any other delivery, and for a control message, `PID.deliver` hands the actor to a parked worker instead.
 
 ### Where the families differ
 
@@ -88,7 +88,7 @@ sequenceDiagram
 
     A->>A: askDeadline, take reply channel
     A->>T: startAskTimer(reply channel, timeout)
-    A->>M: doReceive(context)
+    A->>M: deliver(context)
     A->>A: block on reply channel and ctx.Done
     M->>H: turn runs the message
     alt asker already gave up
@@ -189,7 +189,7 @@ Practical rules for handler code:
 
 - Prefer the PID methods (`ctx.Self().Ask(...)`), which return the error to you, when a failure is expected and should be handled in place.
 - Or give the actor a supervisor with a directive for the errors you expect ([Chapter 9](chap-09.md)); the `ReceiveContext.Ask` and `ReceiveContext.Err` comments name `WithAnyErrorDirective`.
-- `ctx.Ask` blocks the dispatcher worker running this turn for up to `timeout`. A blocked handler holds a worker for the whole wait, and the default pool has `GOMAXPROCS` workers ([Chapter 7, §7.1](chap-07.md#71-the-pieces)), so enough actors asking each other synchronously can stall every actor and grain on the pool. `PipeTo` or `ctx.Request` keep the worker free. Before it blocks, `PID.Ask` called from a turn hands the actor that turn readied to another worker (`worker.handoffRunnext` in `actor/worker.go`), so the asker does not wait on an actor stuck in its own run-next slot.
+- `ctx.Ask` blocks the dispatcher worker running this turn for up to `timeout`. A blocked handler holds a worker for the whole wait, and the default pool has `GOMAXPROCS` workers ([Chapter 7, §7.1](chap-07.md#71-the-pieces)), so enough actors asking each other synchronously can stall every actor and grain on the pool. `PipeTo` or `ctx.Request` keep the worker free. Before it blocks, `PID.Ask` called from a turn hands the actor that turn readied to another worker (`worker.handoffRunnext` in `actor/worker.go`), so the asker does not wait on an actor stuck in its own run-next slot. An `Ask` into a full `BoundedMailbox` does the same before it waits for room ([Chapter 6, §6.4](chap-06.md#64-bounded-mailboxes)).
 
 ## 5.7 PipeTo
 
@@ -239,7 +239,7 @@ They differ in one way. While a departed node's actors are being recreated elsew
 | The dead-letter maps keep entries only for receivers in the actor tree | `TestDeadletterBucketsFollowActorTree` in `actor/dead_letter_test.go` |
 | A remote tell that cannot be delivered becomes a dead letter on the receiving node, and a healthy message in the same batch is still delivered | `TestRemoteTellHandlerPerMessageDeadlettering` in `actor/dead_letter_test.go` |
 | A remote tell batch that fails in transport becomes dead letters on the sending node | `TestRemoteTellCoalescedTransportFailureDeadletters` in `actor/dead_letter_test.go` |
-| A `Tell` made from a turn schedules an idle recipient on the turn's worker, and one made outside a turn goes through the shared queue | `TestReceiveContextTellSchedulesOnTheTurnWorker` in `actor/receive_context_test.go` |
+| A `Tell` made from a turn schedules an idle recipient on the turn's worker, and one made outside a turn goes through the shared queue, whatever the recipient's mailbox | `TestReceiveContextTellSchedulesOnTheTurnWorker` in `actor/receive_context_test.go`; `TestPIDTellToACustomMailbox` in `actor/pid_test.go` |
 | The by-name delivery helper `SendAsync` uses never retries across a relocation handoff, and the one `SendSync` uses does | `TestDeliverBypassingHandoff` and `TestDeliverAcrossHandoff` in `actor/relocation_handoff_test.go` |
 | An actor that tells another actor and then asks it in one turn gets its reply | `TestAskFromATurnHandsOffTheActorItReadied` in `actor/pid_test.go` |
 

@@ -1338,13 +1338,14 @@ func (pid *PID) Ask(ctx context.Context, to *PID, message any, timeout time.Dura
 	// The timeout is armed before the handoff so that nothing runs between the
 	// handoff and the wait: the worker woken by the handoff runs as soon as this
 	// goroutine blocks. It is delivered into responseCh (see askTimer).
+	turnWorker := pid.currentWorker()
 	timeoutTimer := startAskTimer(responseCh, timeout)
-	to.doReceive(receiveContext)
+	to.deliver(receiveContext, turnWorker, false)
 
 	// A turn about to wait for a reply hands the actor it readied, if any,
 	// to another worker: the reply may depend on that actor running.
-	if w := pid.currentWorker(); w != nil {
-		w.handoffRunnext()
+	if turnWorker != nil {
+		turnWorker.handoffRunnext()
 	}
 
 	select {
@@ -2166,10 +2167,11 @@ func (pid *PID) trackRemoteHold(share *inet.CreditShare) {
 	}
 }
 
-// tell is Tell for a sender that may be running a turn. w is the worker running
-// that turn, or nil when the send does not come from a turn; it only decides
-// where an idle recipient is scheduled (see scheduleFrom).
-func (pid *PID) tell(ctx context.Context, to *PID, message any, w *worker) error {
+// tell is Tell for a sender that may be running a turn. turnWorker is the
+// worker running that turn, or nil when the send does not come from a turn. It
+// decides where an idle recipient is scheduled (see scheduleFrom) and what a
+// send that has to wait for room in a mailbox hands off first (see deliver).
+func (pid *PID) tell(ctx context.Context, to *PID, message any, turnWorker *worker) error {
 	state := to.state.Load()
 	if state&uint32(remoteState) != 0 {
 		return pid.remoteTell(ctx, to.getAddress(), message)
@@ -2180,20 +2182,24 @@ func (pid *PID) tell(ctx context.Context, to *PID, message any, w *worker) error
 		return gerrors.ErrDead
 	}
 
-	if to.embedded != nil && to.putValue(ctx, pid, message, w) {
+	if to.embedded != nil {
+		if to.putValue(ctx, pid, message, turnWorker) {
+			return nil
+		}
+	} else if bounded, ok := to.mailbox.(*BoundedMailbox); ok && to.putBounded(ctx, bounded, pid, message, turnWorker) {
 		return nil
 	}
 
 	receiveContext := getContext(to.ctxShard)
 	receiveContext.build(ctx, pid, to, message, true)
 
-	to.doReceive(receiveContext)
+	to.deliver(receiveContext, turnWorker, true)
 	return nil
 }
 
-// batchTell is BatchTell for a sender that may be running a turn; w is as in
-// tell.
-func (pid *PID) batchTell(ctx context.Context, to *PID, messages []any, w *worker) error {
+// batchTell is BatchTell for a sender that may be running a turn; turnWorker is
+// as in tell.
+func (pid *PID) batchTell(ctx context.Context, to *PID, messages []any, turnWorker *worker) error {
 	if !pid.IsRunning() {
 		return gerrors.ErrDead
 	}
@@ -2210,7 +2216,7 @@ func (pid *PID) batchTell(ctx context.Context, to *PID, messages []any, w *worke
 	}
 
 	for _, message := range messages {
-		if err := pid.tell(ctx, to, message, w); err != nil {
+		if err := pid.tell(ctx, to, message, turnWorker); err != nil {
 			return err
 		}
 	}
@@ -2221,11 +2227,11 @@ func (pid *PID) batchTell(ctx context.Context, to *PID, messages []any, w *worke
 // pooled ReceiveContext, and schedules the actor if it was idle. It reports
 // false, delivering nothing, for a message the general path must handle: a
 // control message, which goes to the system queue, or any message while the
-// actor system is stopping, which doReceive refuses.
+// actor system is stopping, which deliver refuses.
 //
 // Like build for an asynchronous send, it detaches a cancelable context from
 // its cancellation, since the message outlives the send.
-func (pid *PID) putValue(ctx context.Context, from *PID, message any, w *worker) bool {
+func (pid *PID) putValue(ctx context.Context, from *PID, message any, turnWorker *worker) bool {
 	if isControlMessage(message) {
 		return false
 	}
@@ -2245,7 +2251,43 @@ func (pid *PID) putValue(ctx context.Context, from *PID, message any, w *worker)
 	}
 
 	if pid.schedState.TrySchedule() {
-		pid.scheduleFrom(w)
+		pid.scheduleFrom(turnWorker)
+	}
+
+	return true
+}
+
+// putBounded is putValue for an actor whose mailbox is a BoundedMailbox. It also
+// reports false for a message the disposed mailbox refuses, which deliver turns
+// into a dead letter.
+//
+// Callers ask for the concrete mailbox type, not for an interface: a type that
+// embeds a BoundedMailbox would satisfy the interface too, and its own Enqueue
+// would be bypassed.
+func (pid *PID) putBounded(ctx context.Context, mailbox *BoundedMailbox, from *PID, message any, turnWorker *worker) bool {
+	if isControlMessage(message) {
+		return false
+	}
+
+	if system := pid.actorSystem; system != nil && system.isStopping() {
+		return false
+	}
+
+	if ctx.Done() != nil {
+		ctx = context.WithoutCancel(ctx)
+	}
+
+	if err := mailbox.put(ctx, from, pid, message, turnWorker); err != nil {
+		return false
+	}
+
+	if pid.metricsEnabled {
+		// the message is queued and waiting: count it for actor.mailbox.size.
+		pid.mailboxEnqueued.Add(1)
+	}
+
+	if pid.schedState.TrySchedule() {
+		pid.scheduleFrom(turnWorker)
 	}
 
 	return true
@@ -2262,16 +2304,17 @@ func (pid *PID) currentWorker() *worker {
 }
 
 // scheduleFrom puts the actor, which the caller has just moved to Scheduled,
-// on the ready queue. When the message that woke it was sent from a turn on w,
-// the actor goes on w's own local queue, as a task forked by a ForkJoinPool
-// worker (Akka's default dispatcher) goes on that worker's deque and a goroutine
-// readied by the running one goes to its P's run queue: the recipient then runs
-// on the core that just wrote its message, and the send takes no shared lock.
+// on the ready queue. When the message that woke it was sent from a turn on
+// turnWorker, the actor goes on that worker's own local queue, as a task forked
+// by a ForkJoinPool worker (Akka's default dispatcher) goes on that worker's
+// deque and a goroutine readied by the running one goes to its P's run queue:
+// the recipient then runs on the core that just wrote its message, and the send
+// takes no shared lock.
 // An actor of another actor system has another dispatcher, so it is always
 // scheduled on its own.
-func (pid *PID) scheduleFrom(w *worker) {
-	if w != nil && w.dispatcher == pid.dispatcher {
-		w.scheduleLocal(pid)
+func (pid *PID) scheduleFrom(turnWorker *worker) {
+	if turnWorker != nil && turnWorker.dispatcher == pid.dispatcher {
+		turnWorker.scheduleLocal(pid)
 		return
 	}
 
@@ -2283,6 +2326,24 @@ func (pid *PID) scheduleFrom(w *worker) {
 // flight. This is the entry point for internal message delivery that
 // may carry control-plane messages (PoisonPill, Panicking, etc.).
 func (pid *PID) doReceive(receiveCtx *ReceiveContext) {
+	pid.deliver(receiveCtx, nil, false)
+}
+
+// deliver puts a message on the actor's system queue or user mailbox and
+// schedules the actor if it was idle. A message the mailbox refuses is
+// dead-lettered.
+//
+// turnWorker is the worker running the sender's turn, nil when there is none. A
+// BoundedMailbox hands the actor in that worker's run-next slot to another
+// worker before the send waits for room.
+//
+// isTell tells a Tell from the other deliveries. Its sender does not wait for
+// the message to be handled, so an idle actor goes where putValue puts it, on
+// the sending turn's own worker. Every other sender waits for the message to be
+// handled, an Ask, or is a system or remote delivery, so the actor is handed to
+// a parked worker directly, as it is for a control message; see
+// readyQueue.pushHandoff.
+func (pid *PID) deliver(receiveCtx *ReceiveContext, turnWorker *worker, isTell bool) {
 	msg := receiveCtx.Message()
 
 	if system := pid.actorSystem; system != nil && system.isStopping() {
@@ -2298,8 +2359,16 @@ func (pid *PID) doReceive(receiveCtx *ReceiveContext) {
 
 	if isControlMessage(msg) {
 		pid.systemQueue.push(receiveCtx)
+		isTell = false
 	} else {
-		if err := pid.mailbox.Enqueue(receiveCtx); err != nil {
+		var err error
+		if bounded, ok := pid.mailbox.(*BoundedMailbox); ok && turnWorker != nil {
+			err = bounded.enqueueFrom(receiveCtx, turnWorker)
+		} else {
+			err = pid.mailbox.Enqueue(receiveCtx)
+		}
+
+		if err != nil {
 			pid.getLogger().Warn(err)
 			pid.handleReceivedError(receiveCtx, err)
 			// The refused context never enters the mailbox, so no dequeue or
@@ -2315,12 +2384,16 @@ func (pid *PID) doReceive(receiveCtx *ReceiveContext) {
 		}
 	}
 
-	// Every sender on this path waits for the message to be handled, an Ask,
-	// or is a system or remote delivery, so the actor is handed to a parked
-	// worker directly; see readyQueue.pushHandoff.
-	if pid.schedState.TrySchedule() {
-		pid.dispatcher.scheduleHandoff(pid)
+	if !pid.schedState.TrySchedule() {
+		return
 	}
+
+	if isTell {
+		pid.scheduleFrom(turnWorker)
+		return
+	}
+
+	pid.dispatcher.scheduleHandoff(pid)
 }
 
 // runTurn implements schedulable. A dispatcher worker calls this after
@@ -2334,15 +2407,15 @@ func (pid *PID) doReceive(receiveCtx *ReceiveContext) {
 // with none waiting, the turn goes on with a new budget (see
 // worker.hasWaitingWork).
 //
-// turnWorker names w while the turn owns the actor and is cleared before every
-// release of ownership, so a send made by the next owner's turn never sees this
-// worker.
-func (pid *PID) runTurn(w *worker) {
+// The PID's turnWorker field names the worker while the turn owns the actor and
+// is cleared before every release of ownership, so a send made by the next
+// owner's turn never sees this worker.
+func (pid *PID) runTurn(turnWorker *worker) {
 	if !pid.schedState.TakeForProcessing() {
 		return
 	}
 
-	pid.turnWorker.Store(w)
+	pid.turnWorker.Store(turnWorker)
 
 	for {
 		// The clock is read and the turn's start recorded once per budget,
@@ -2353,9 +2426,9 @@ func (pid *PID) runTurn(w *worker) {
 		// next costs every turn, the one-message turn included, a copy or a
 		// reload of it.
 		now := time.Now()
-		w.beginTurn(now)
+		turnWorker.beginTurn(now)
 
-		for range w.dispatcher.throughput {
+		for range turnWorker.dispatcher.throughput {
 			// PostStart goes first at every message boundary, not only at the
 			// start of the turn: a restart can arm it while this turn is already
 			// running, and the messages still queued must not run ahead of it.
@@ -2376,7 +2449,7 @@ func (pid *PID) runTurn(w *worker) {
 					return
 				}
 
-				pid.turnWorker.Store(w)
+				pid.turnWorker.Store(turnWorker)
 				continue
 			}
 
@@ -2387,7 +2460,7 @@ func (pid *PID) runTurn(w *worker) {
 					return
 				}
 
-				pid.turnWorker.Store(w)
+				pid.turnWorker.Store(turnWorker)
 				continue
 			}
 
@@ -2402,14 +2475,14 @@ func (pid *PID) runTurn(w *worker) {
 
 		// A spent budget ends the turn only when another actor is waiting for
 		// this worker; otherwise the turn goes on with a new one.
-		if w.hasWaitingWork() {
+		if turnWorker.hasWaitingWork() {
 			break
 		}
 	}
 
 	pid.turnWorker.Store(nil)
 	pid.schedState.YieldToScheduled()
-	w.reschedule(pid)
+	turnWorker.reschedule(pid)
 }
 
 // finishOrReclaim attempts the Processing -> Idle transition. Returns
@@ -4135,18 +4208,19 @@ func (pid *PID) firePostStart() {
 	pid.firePostStartFrom(nil)
 }
 
-// firePostStartFrom is firePostStart for an actor spawned from a turn on w,
-// nil when the spawn came from outside the workers. The actor goes on w's own
-// queue, as a message the turn sends does (see scheduleFrom), rather than
-// through the global ring: a tree of spawns, each node spawning its children
-// from its turn, then fans out through the rings and their steals instead of
-// queueing every child behind the ring's gate and mutex. w is the worker of
-// the parent's current turn; a SpawnChild made from another goroutine while
-// that turn runs queues the child on that worker too, which is safe, the
-// queues are locked, and only decides where the child runs first.
-func (pid *PID) firePostStartFrom(w *worker) {
+// firePostStartFrom is firePostStart for an actor spawned from a turn on
+// turnWorker, nil when the spawn came from outside the workers. The actor goes
+// on that worker's own queue, as a message the turn sends does (see
+// scheduleFrom), rather than through the global ring: a tree of spawns, each
+// node spawning its children from its turn, then fans out through the rings and
+// their steals instead of queueing every child behind the ring's gate and
+// mutex. turnWorker is the worker of the parent's current turn; a SpawnChild
+// made from another goroutine while that turn runs queues the child on that
+// worker too, which is safe, the queues are locked, and only decides where the
+// child runs first.
+func (pid *PID) firePostStartFrom(turnWorker *worker) {
 	if pid.schedState.TrySchedule() {
-		pid.scheduleFrom(w)
+		pid.scheduleFrom(turnWorker)
 	}
 }
 
