@@ -6,7 +6,7 @@ require (
 	github.com/Workiva/go-datastructures v1.1.8
 	github.com/andybalholm/brotli v1.3.0
 	github.com/bytedance/sonic v1.16.0
-	github.com/cenkalti/backoff/v7 v7.1.1
+	github.com/cenkalti/backoff/v7 v7.1.4
 	github.com/fxamacker/cbor/v2 v2.10.0
 	github.com/google/uuid v1.6.0
 	github.com/hashicorp/consul/api/v2 v2.0.0
