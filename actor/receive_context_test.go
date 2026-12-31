@@ -3477,15 +3477,16 @@ func TestReceiveContextCarriesTheAskDeadline(t *testing.T) {
 		require.NoError(t, sender.Err())
 	})
 
-	t.Run("a recycled context forgets the deadline and a clone keeps it", func(t *testing.T) {
-		rctx := getContext(0)
+	t.Run("a recycled context forgets the deadline and its envelope keeps it", func(t *testing.T) {
+		rctx := getContext()
 		rctx.ctx = parent
 		rctx.deadline = askDeadline(parent, time.Minute)
 		_ = rctx.Context()
 
-		clone := cloneContext(rctx)
-		require.Equal(t, rctx.deadline, clone.deadline)
-		require.Nil(t, clone.deadlineScope)
+		again := new(ReceiveContext)
+		again.open(envelopeOf(rctx.ctx, rctx), nil)
+		require.Equal(t, rctx.deadline, again.deadline)
+		require.Nil(t, again.deadlineScope)
 
 		rctx.reset()
 		require.Zero(t, rctx.deadline)
@@ -3512,19 +3513,10 @@ func TestActorSkipsAnExpiredAskAtDispatch(t *testing.T) {
 	worker.dispatchOne(received, time.Now())
 }
 
-// TestReceiveContextResetClearsRemoteOrigin pins that a pooled context never
-// carries the remote origin of a previous message: a recycled context would
-// otherwise make a BoundedMailbox refuse a local sender instead of blocking it.
-func TestReceiveContextResetClearsRemoteOrigin(t *testing.T) {
-	rctx := &ReceiveContext{remote: true}
-	rctx.reset()
-	assert.False(t, rctx.remote)
-}
-
-// TestReceiveContextReuse verifies that the default mailbox's turn context is
-// refilled for each message without leaking what handling the previous one
+// TestReceiveContextOpen verifies that a worker's turn context is
+// filled for each message without leaking what handling the previous one
 // left on it.
-func TestReceiveContextReuse(t *testing.T) {
+func TestReceiveContextOpen(t *testing.T) {
 	self := &PID{}
 	sender := &PID{}
 	ctx := context.WithValue(context.Background(), mailboxTestCtxKey{}, "v")
@@ -3532,14 +3524,10 @@ func TestReceiveContextReuse(t *testing.T) {
 	// each case leaves exactly one field behind, so every condition of the
 	// reset check is exercised on its own
 	leftBehind := map[string]func(rctx *ReceiveContext){
-		"an error":                 func(rctx *ReceiveContext) { rctx.err = assert.AnError },
-		"a reply channel":          func(rctx *ReceiveContext) { rctx.response = make(chan any, 1) },
-		"a request id":             func(rctx *ReceiveContext) { rctx.requestID = "request" },
-		"a reply route":            func(rctx *ReceiveContext) { rctx.requestReplyTo = new(commands.AsyncReplyTo) },
-		"a deadline":               func(rctx *ReceiveContext) { rctx.deadline = 1 },
-		"a deadline scope":         func(rctx *ReceiveContext) { rctx.deadlineScope = new(askScope) },
-		"a remote credit share":    func(rctx *ReceiveContext) { rctx.remoteHold = new(dynaport.CreditShare) },
-		"the remote origin marker": func(rctx *ReceiveContext) { rctx.remote = true },
+		"an error":        func(rctx *ReceiveContext) { rctx.err = assert.AnError },
+		"a reply channel": func(rctx *ReceiveContext) { rctx.response = make(chan any, 1) },
+		"a request id":    func(rctx *ReceiveContext) { rctx.requestID = "request" },
+		"a deadline":      func(rctx *ReceiveContext) { rctx.deadline = 1 },
 	}
 
 	for name, leave := range leftBehind {
@@ -3547,15 +3535,11 @@ func TestReceiveContextReuse(t *testing.T) {
 			rctx := &ReceiveContext{self: self}
 			leave(rctx)
 
-			rctx.reuse(ctx, sender, self, "next")
+			rctx.open(newTellEnvelope(ctx, sender, "next"), self)
 			require.NoError(t, rctx.getError())
 			require.Nil(t, rctx.response)
 			require.Empty(t, rctx.requestID)
-			require.Nil(t, rctx.requestReplyTo)
 			require.Zero(t, rctx.deadline)
-			require.Nil(t, rctx.deadlineScope)
-			require.Nil(t, rctx.remoteHold)
-			require.False(t, rctx.remote)
 			require.Same(t, self, rctx.Self(), "a reset must not lose the actor")
 			require.Same(t, sender, rctx.Sender())
 			require.Equal(t, "next", rctx.Message())
@@ -3565,12 +3549,12 @@ func TestReceiveContextReuse(t *testing.T) {
 
 	t.Run("fills a clean context", func(t *testing.T) {
 		rctx := &ReceiveContext{}
-		rctx.reuse(context.Background(), nil, self, "first")
+		rctx.open(newTellEnvelope(context.Background(), nil, "first"), self)
 		require.Same(t, self, rctx.Self())
 		require.Nil(t, rctx.sender)
 		require.Equal(t, "first", rctx.Message())
 
-		rctx.reuse(ctx, sender, self, "second")
+		rctx.open(newTellEnvelope(ctx, sender, "second"), self)
 		require.Same(t, sender, rctx.Sender())
 		require.Equal(t, "second", rctx.Message())
 	})
@@ -3623,32 +3607,72 @@ func TestReceiveContextTellSchedulesOnTheTurnWorker(t *testing.T) {
 	})
 }
 
-func TestInheritReplyRouteMovesTheReplyGuard(t *testing.T) {
+// TestReceiveContextForwardMovesTheReplyGuard verifies that a forward hands the right
+// to answer an Ask to the receiver, and that at most one of the two can use it.
+func TestReceiveContextForwardMovesTheReplyGuard(t *testing.T) {
+	forward := func(t *testing.T, rctx *ReceiveContext) *ReceiveContext {
+		d := newDispatcher(2, dispatcherThroughput)
+		recipient := newDispatchTestPID(d)
+		recipient.setState(runningState, true)
+		rctx.ctx, rctx.self, rctx.sender, rctx.message = context.Background(), newDispatchTestPID(d), &PID{}, new(testpb.TestReply)
+		rctx.Forward(recipient)
+
+		received := dequeueContext(recipient.mailbox)
+		require.NotNil(t, received)
+		require.Same(t, rctx.sender, received.Sender())
+		require.Same(t, rctx.message, received.Message())
+		return received
+	}
+
 	t.Run("the forwarding context can no longer reply and the receiver can", func(t *testing.T) {
-		from := &ReceiveContext{response: make(chan any, 1)}
-		to := &ReceiveContext{}
-		to.inheritReplyRoute(from)
+		from := &ReceiveContext{response: make(chan any, 1), deadline: 1}
+		to := forward(t, from)
 
 		require.True(t, from.responseClosed.Load())
 		require.False(t, to.responseClosed.Load())
 		require.Equal(t, from.response, to.response)
+		require.Equal(t, from.deadline, to.deadline)
 	})
 
 	t.Run("a reply already sent closes the receiver too", func(t *testing.T) {
 		from := &ReceiveContext{response: make(chan any, 1)}
 		from.responseClosed.Store(true)
-		to := &ReceiveContext{}
-		to.inheritReplyRoute(from)
-
-		require.True(t, to.responseClosed.Load())
+		require.True(t, forward(t, from).responseClosed.Load())
 	})
 
-	t.Run("a context without a reply channel passes no guard", func(t *testing.T) {
-		from := &ReceiveContext{}
-		to := &ReceiveContext{}
-		to.inheritReplyRoute(from)
+	t.Run("an async request keeps its reply route", func(t *testing.T) {
+		from := &ReceiveContext{requestID: "request", requestReplyTo: new(commands.AsyncReplyTo)}
+		to := forward(t, from)
+		require.Equal(t, "request", to.requestID)
+		require.Same(t, from.requestReplyTo, to.requestReplyTo)
+	})
 
+	t.Run("a Tell has no route and its error stays behind", func(t *testing.T) {
+		to := forward(t, &ReceiveContext{err: assert.AnError})
 		require.Nil(t, to.response)
-		require.False(t, to.responseClosed.Load())
+		require.NoError(t, to.getError())
 	})
+}
+
+// TestReceiveContextForwardWaitsForRoom verifies that a forward to a full
+// BoundedMailbox waits and completes once there is room.
+func TestReceiveContextForwardWaitsForRoom(t *testing.T) {
+	pool := newDispatcher(2, dispatcherThroughput)
+	t.Cleanup(pool.signalStop)
+	mailbox := newFullBoundedMailbox(t)
+	recipient := newCustomMailboxTestPID(pool, mailbox)
+	received := &ReceiveContext{self: newDispatchTestPID(pool), sender: &PID{}, message: new(testpb.TestSend)}
+
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		received.Forward(recipient)
+	}()
+
+	pause.For(20 * time.Millisecond)
+	require.EqualValues(t, 2, mailbox.Len(), "the forward must still be waiting")
+	require.NotNil(t, dequeueContext(mailbox))
+	requireReturns(t, returned)
+	require.NoError(t, received.getError())
+	require.EqualValues(t, 2, mailbox.Len())
 }

@@ -40,7 +40,7 @@ func TestNonBlockingBoundedMailbox(t *testing.T) {
 		mailbox := NewNonBlockingBoundedMailbox(20)
 		var count int
 		for {
-			if err := mailbox.Enqueue(&ReceiveContext{}); err != nil {
+			if err := enqueueContext(mailbox, &ReceiveContext{}); err != nil {
 				require.ErrorIs(t, err, gerrors.ErrMailboxFull)
 				break
 			}
@@ -53,11 +53,11 @@ func TestNonBlockingBoundedMailbox(t *testing.T) {
 	t.Run("With FIFO ordering", func(t *testing.T) {
 		mailbox := NewNonBlockingBoundedMailbox(4)
 		for i := range 4 {
-			require.NoError(t, mailbox.Enqueue(&ReceiveContext{message: testpb.TestMessage_builder{Priority: int64(i)}.Build()}))
+			require.NoError(t, enqueueContext(mailbox, &ReceiveContext{message: testpb.TestMessage_builder{Priority: int64(i)}.Build()}))
 		}
 
 		for i := range 4 {
-			actual := mailbox.Dequeue()
+			actual := dequeueContext(mailbox)
 			require.NotNil(t, actual)
 			msg, ok := actual.Message().(*testpb.TestMessage)
 			require.True(t, ok)
@@ -67,26 +67,26 @@ func TestNonBlockingBoundedMailbox(t *testing.T) {
 
 	t.Run("With overflow returning ErrMailboxFull", func(t *testing.T) {
 		mailbox := NewNonBlockingBoundedMailbox(2)
-		require.NoError(t, mailbox.Enqueue(&ReceiveContext{}))
-		require.NoError(t, mailbox.Enqueue(&ReceiveContext{}))
-		err := mailbox.Enqueue(&ReceiveContext{})
+		require.NoError(t, enqueueContext(mailbox, &ReceiveContext{}))
+		require.NoError(t, enqueueContext(mailbox, &ReceiveContext{}))
+		err := enqueueContext(mailbox, &ReceiveContext{})
 		require.ErrorIs(t, err, gerrors.ErrMailboxFull)
 	})
 
 	t.Run("With empty mailbox returning nil", func(t *testing.T) {
 		mailbox := NewNonBlockingBoundedMailbox(2)
 		require.True(t, mailbox.IsEmpty())
-		require.Nil(t, mailbox.Dequeue())
+		require.Nil(t, dequeueContext(mailbox))
 		require.Zero(t, mailbox.Len())
 	})
 
 	t.Run("With enqueue after draining", func(t *testing.T) {
 		mailbox := NewNonBlockingBoundedMailbox(2)
-		require.NoError(t, mailbox.Enqueue(&ReceiveContext{}))
-		require.NoError(t, mailbox.Enqueue(&ReceiveContext{}))
-		require.ErrorIs(t, mailbox.Enqueue(&ReceiveContext{}), gerrors.ErrMailboxFull)
-		require.NotNil(t, mailbox.Dequeue())
-		require.NoError(t, mailbox.Enqueue(&ReceiveContext{}))
+		require.NoError(t, enqueueContext(mailbox, &ReceiveContext{}))
+		require.NoError(t, enqueueContext(mailbox, &ReceiveContext{}))
+		require.ErrorIs(t, enqueueContext(mailbox, &ReceiveContext{}), gerrors.ErrMailboxFull)
+		require.NotNil(t, dequeueContext(mailbox))
+		require.NoError(t, enqueueContext(mailbox, &ReceiveContext{}))
 		require.False(t, mailbox.IsEmpty())
 		mailbox.Dispose()
 	})
@@ -108,7 +108,7 @@ func TestNonBlockingBoundedMailbox(t *testing.T) {
 		// a single consumer, as the Mailbox contract requires
 		go func() {
 			for {
-				if msg := mailbox.Dequeue(); msg != nil {
+				if msg := dequeueContext(mailbox); msg != nil {
 					dequeued.Add(1)
 					continue
 				}
@@ -128,7 +128,7 @@ func TestNonBlockingBoundedMailbox(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				for range perProducer {
-					if err := mailbox.Enqueue(&ReceiveContext{}); err == nil {
+					if err := enqueueContext(mailbox, &ReceiveContext{}); err == nil {
 						enqueued.Add(1)
 					}
 				}

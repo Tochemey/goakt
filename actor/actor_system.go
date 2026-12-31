@@ -938,7 +938,7 @@ type ActorSystem interface {
 	// handleRemoteTell handles an asynchronous message to an actor. The
 	// caller may pass a pre-resolved sender PID; callers that don't have one
 	// (or only have an ad-hoc NoSender) can pass the system's NoSender and
-	// let toReceiveContext materialise the sender from the wire message.
+	// let resolveDispatch materialise the sender from the wire message.
 	handleRemoteTell(ctx context.Context, from *PID, to *PID, message any) error
 	// putActorOnCluster synchronously writes the actor's registry record to
 	// the cluster store
@@ -2744,22 +2744,18 @@ func (x *actorSystem) handleRemoteAsk(ctx context.Context, to *PID, message any,
 	}
 	message = decoded
 
-	receiveContext := toReceiveContext(ctx, from, to, message, false)
-	receiveContext.deadline = askDeadline(ctx, timeout)
-	receiveContext.remote = true
+	envelope, responseCh := newAskEnvelope(ctx, from, message, askDeadline(ctx, timeout))
+	envelope = envelope.fromRemote(nil)
 
-	responseCh := receiveContext.response
-
-	// doReceive hands the context to the mailbox; it can be recycled and
-	// rebuilt for an unrelated message at any point after, so only the
-	// per-request response channel captured above may be touched from here
-	// on. A reply arriving after this Ask gives up lands in that
-	// unreachable channel and is dropped with it.
+	// doReceive hands the envelope over; it can be reused for an unrelated
+	// message at any point after, so only the per-request response channel
+	// may be touched from here on. A reply arriving after this Ask gives up
+	// lands in that unreachable channel and is dropped with it.
 	//
 	// The timeout is armed before the handoff and delivered into responseCh,
 	// as in PID.Ask (see askTimer).
 	timeoutTimer := startAskTimer(responseCh, timeout)
-	to.doReceive(receiveContext)
+	to.doReceive(envelope)
 
 	// await patiently to receive the response from the actor
 	// or wait for the context to be done
@@ -2801,7 +2797,7 @@ func (x *actorSystem) handleRemoteTell(ctx context.Context, from *PID, to *PID, 
 
 // handleRemoteTellHeld dispatches a remote tell whose flow-control credit
 // share is hold (nil on paths without leasing). Ownership of hold transfers
-// to the delivered ReceiveContext only on a nil return: the context releases
+// to the delivered message only on a nil return: the actor releases
 // it when the message leaves the mailbox. On error the caller keeps
 // ownership and must release.
 func (x *actorSystem) handleRemoteTellHeld(ctx context.Context, from *PID, to *PID, message any, hold *inet.CreditShare) error {
@@ -2814,15 +2810,11 @@ func (x *actorSystem) handleRemoteTellHeld(ctx context.Context, from *PID, to *P
 		return err
 	}
 
-	receiveCtx := toReceiveContext(ctx, resolvedFrom, to, decoded, true)
-	receiveCtx.remote = true
-
 	if hold != nil {
-		receiveCtx.remoteHold = hold
 		to.trackRemoteHold(hold)
 	}
 
-	to.doReceive(receiveCtx)
+	to.doReceive(newTellEnvelope(ctx, resolvedFrom, decoded).fromRemote(hold))
 	return nil
 }
 

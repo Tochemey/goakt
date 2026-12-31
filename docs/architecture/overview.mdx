@@ -57,9 +57,9 @@ describes the internal architecture of each major subsystem. Two of its chapters
 - **Scheduler**: [Chapter 7, Dispatch](https://github.com/tochemey/goakt/blob/main/book/chapters/chap-07.md). What it covers: Fixed worker pool, actor state
   machine, ready queue, work stealing, system-message priority. To tune the pool, see
   [Tuning the dispatcher](/actor/actor-system#tuning-the-dispatcher).
-- **Context pools**: [Chapter 8, The pool](https://github.com/tochemey/goakt/blob/main/book/chapters/chap-08.md#the-pool) and, for grains,
-  [Chapter 14, The context pool](https://github.com/tochemey/goakt/blob/main/book/chapters/chap-14.md#145-the-context-pool). What they cover: Sharded lock-free
-  `ReceiveContext` / `GrainContext` recycling, MPMC rings, ABA safety, pairwise Tell as the scaling surface.
+- **Contexts**: [Chapter 8, One object per message](https://github.com/tochemey/goakt/blob/main/book/chapters/chap-08.md#81-one-object-per-message) and, for grains,
+  [Chapter 14, The context pool](https://github.com/tochemey/goakt/blob/main/book/chapters/chap-14.md#145-the-context-pool). What they cover: how a worker
+  reuses one `ReceiveContext`, the sharded `GrainContext` pool, MPMC rings and ABA safety.
 
 ## See also
 

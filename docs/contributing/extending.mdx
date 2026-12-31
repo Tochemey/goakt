@@ -45,8 +45,8 @@ Create a sub-package under `discovery/`. Pass the provider to `ClusterConfig` wh
 package actor
 
 type Mailbox interface {
-    Enqueue(msg *ReceiveContext) error
-    Dequeue() *ReceiveContext
+    Enqueue(msg Envelope) error
+    Dequeue() (msg Envelope, ok bool)
     IsEmpty() bool
     Len() int64
     Dispose()
@@ -54,7 +54,8 @@ type Mailbox interface {
 ```
 
 - **Enqueue**: Push a message. Return error when full (bounded mailbox).
-- **Dequeue**: Fetch the next message. Called only from the processing goroutine.
+- **Dequeue**: Fetch the next message, exactly as it was pushed; `ok` is false when the mailbox is empty. It must not
+  block. Called only from the processing goroutine.
 - **IsEmpty** / **Len**: Query mailbox state.
 - **Dispose**: Free resources, unblock any waiters.
 

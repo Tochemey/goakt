@@ -62,21 +62,17 @@ func Ask(ctx context.Context, to *PID, message any, timeout time.Duration) (resp
 	}
 	message = decoded
 
-	receiveContext := toReceiveContext(ctx, from, to, message, false)
-	receiveContext.deadline = askDeadline(ctx, timeout)
+	envelope, responseCh := newAskEnvelope(ctx, from, message, askDeadline(ctx, timeout))
 
-	responseCh := receiveContext.response
-
-	// doReceive hands the context to the mailbox; it can be recycled and
-	// rebuilt for an unrelated message at any point after, so only the
-	// per-request response channel captured above may be touched from here
-	// on. A reply arriving after this Ask gives up lands in that
-	// unreachable channel and is dropped with it.
+	// doReceive hands the envelope over; it can be reused for an unrelated
+	// message at any point after, so only the per-request response channel
+	// may be touched from here on. A reply arriving after this Ask gives up
+	// lands in that unreachable channel and is dropped with it.
 	//
 	// The timeout is armed before the handoff and delivered into responseCh,
 	// as in PID.Ask (see askTimer).
 	timeoutTimer := startAskTimer(responseCh, timeout)
-	to.doReceive(receiveContext)
+	to.doReceive(envelope)
 
 	// await patiently to receive the response from the actor
 	// or wait for the context to be done
@@ -130,11 +126,7 @@ func Tell(ctx context.Context, to *PID, message any) error {
 		return err
 	}
 
-	if to.embedded != nil && to.putValue(ctx, from, decoded, nil) {
-		return nil
-	}
-
-	to.doReceive(toReceiveContext(ctx, from, to, decoded, true))
+	to.deliverTell(ctx, from, decoded, nil)
 	return nil
 }
 
@@ -165,19 +157,6 @@ func BatchAsk(ctx context.Context, to *PID, timeout time.Duration, messages ...a
 		responses <- response
 	}
 	return
-}
-
-// toReceiveContext builds a ReceiveContext for delivery into to's mailbox.
-// The caller is responsible for resolving the sender PID and decoding the
-// message into a typed payload; this function performs no interpretation.
-//
-// RemoteMessage wire payloads must be passed through unwrapRemoteMessage
-// first so a single helper owns the serializer + sender-address resolution
-// path (see handleRemoteTell, handleRemoteAsk).
-func toReceiveContext(ctx context.Context, from, to *PID, message any, async bool) *ReceiveContext {
-	rc := getContext(to.ctxShard)
-	rc.build(ctx, from, to, message, async)
-	return rc
 }
 
 // unwrapRemoteMessage turns a wire RemoteMessage into the two runtime values

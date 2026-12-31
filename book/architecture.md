@@ -193,20 +193,16 @@ The repository is organised by package. `actor` holds almost half of the hand-wr
 
 ```mermaid
 flowchart TD
-    Send["Tell / Ask"] --> Fast{"Tell, default mailbox,<br/>ordinary message?"}
-    Fast -->|"yes"| Put["PID.putValue stores the message<br/>in a mailbox slot"]
-    Fast -->|"no"| DoReceive["PID.doReceive<br/>(pooled ReceiveContext)"]
-    DoReceive --> Control{"control message?"}
+    Send["Tell / Ask"] --> Control{"control message?"}
     Control -->|"yes"| SysQueue["system queue"]
-    Control -->|"no"| Mailbox["mailbox"]
-    Put -->|"the producer wins Idle → Scheduled"| Ready["dispatcher ready queue"]
-    SysQueue -->|"the producer wins Idle → Scheduled"| Ready
+    Control -->|"no"| Mailbox["mailbox,<br/>which stores the message its own way"]
+    SysQueue -->|"the producer wins Idle → Scheduled"| Ready["dispatcher ready queue"]
     Mailbox -->|"the producer wins Idle → Scheduled"| Ready
     Ready --> Turn["worker runs a turn:<br/>up to the throughput budget (32 by default),<br/>control messages first"]
     Turn --> Receive["Receive"]
 ```
 
-A local `Tell` on the default mailbox stores into a slot with `PID.putValue`; every other send, including `Ask`, goes through `PID.doReceive` and a pooled `ReceiveContext`. The producer that wins `Idle → Scheduled` enqueues the actor; a worker runs one turn (control messages first, then user messages, up to the throughput budget). An `Ask` carries a deadline; a turn skips an `Ask` whose sender stopped waiting. Failures in `Receive` leave the turn for supervision.
+A send is the same whatever mailbox the actor has. It puts the message, its sender and its context in an `Envelope` and enqueues that, a local `Tell` through `PID.deliverTell` and every other delivery through `PID.doReceive`; the turn that dequeues it fills the `ReceiveContext` the handler sees. The producer that wins `Idle → Scheduled` enqueues the actor; a worker runs one turn (control messages first, then user messages, up to the throughput budget). An `Ask` carries a deadline; a turn skips an `Ask` whose sender stopped waiting. Failures in `Receive` leave the turn for supervision.
 
 Detail: [Chapter 1, "How a message reaches `Receive`"](chapters/chap-01.md#how-a-message-reaches-receive), [Chapter 5, §5.2–§5.3](chapters/chap-05.md#52-what-a-message-carries), [Chapter 6, §6.2](chapters/chap-06.md#62-the-default-mailbox), [Chapter 7, §7.2–§7.6](chapters/chap-07.md#72-the-dispatch-state), [Chapter 9](chapters/chap-09.md).
 
@@ -331,7 +327,7 @@ At most one worker runs an actor at any moment, so an actor's own state needs no
 
 ### Message ordering
 
-Messages from one sender to one actor with a FIFO mailbox are handled in the order they were sent (`TestMessageOrdering` in `actor/pid_test.go`; `TestEmbeddedMailboxFIFOOrder` in `actor/embedded_mailbox_test.go`). The exceptions are documented in their chapters:
+Messages from one sender to one actor with a FIFO mailbox are handled in the order they were sent (`TestMessageOrdering` in `actor/pid_test.go`; `TestUnboundedMailboxFIFOOrder` in `actor/unbounded_mailbox_test.go`). The exceptions are documented in their chapters:
 
 - Priority mailboxes order by priority, and the fair mailbox keeps order per sender only ([Chapter 6, §6.3](chapters/chap-06.md#63-choosing-a-mailbox)).
 - Control messages such as `PoisonPill` and `Terminated` overtake queued user messages ([Chapter 7, §7.4](chapters/chap-07.md#74-the-system-queue)).
@@ -441,7 +437,7 @@ Each datacenter is an independent cluster; nothing in the registry is shared bet
 | **Guardian** | One of the three built-in actors at the top of the tree: `GoAktRootGuardian`, `GoAktSystemGuardian`, `GoAktUserGuardian` ([Chapter 3, §3.4](chapters/chap-03.md#34-the-guardian-tree)). |
 | **Handoff window** | The three seconds after a node departs during which `SendSync` retries a name that still resolves to the departed node ([Chapter 21, §21.12](chapters/chap-21.md#2112-the-handoff-window)). |
 | **Lane** | One duplex TCP connection to a peer, for control, ordinary or large traffic ([Chapter 15, §15.3](chapters/chap-15.md#153-architecture)). |
-| **Mailbox** | The per-actor queue of user messages. The default is the embedded mailbox; nine other kinds exist ([Chapter 6, §6.3](chapters/chap-06.md#63-choosing-a-mailbox)). |
+| **Mailbox** | The per-actor queue of user messages. The default is `UnboundedMailbox`; seven other kinds exist ([Chapter 6, §6.3](chapters/chap-06.md#63-choosing-a-mailbox)). |
 | **Passivation** | Stopping an idle actor according to its strategy: time-based (the default, two minutes), message-count or long-lived ([Chapter 10](chapters/chap-10.md)). |
 | **PID** | The handle to an actor, local or remote. Every send, watch and stop goes through one ([Chapter 4](chapters/chap-04.md)). |
 | **Reentrancy** | Letting an actor handle other messages while it waits for the reply to its own request. Modes: `Off` (requests refused, the default), `AllowAll`, `StashNonReentrant` ([Chapter 8, §8.5](chapters/chap-08.md#85-reentrancy-requests-that-do-not-block)). |

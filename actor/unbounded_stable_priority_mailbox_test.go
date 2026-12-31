@@ -34,14 +34,14 @@ import (
 func TestUnboundedStablePriorityMailbox(t *testing.T) {
 	t.Run("With priority ordering", func(t *testing.T) {
 		mailbox := NewUnboundedStablePriorityMailbox(highestPriority)
-		require.NoError(t, mailbox.Enqueue(&ReceiveContext{message: testpb.TestMessage_builder{Priority: 1}.Build()}))
-		require.NoError(t, mailbox.Enqueue(&ReceiveContext{message: testpb.TestMessage_builder{Priority: 5}.Build()}))
-		require.NoError(t, mailbox.Enqueue(&ReceiveContext{message: testpb.TestMessage_builder{Priority: 2}.Build()}))
+		require.NoError(t, enqueueContext(mailbox, &ReceiveContext{message: testpb.TestMessage_builder{Priority: 1}.Build()}))
+		require.NoError(t, enqueueContext(mailbox, &ReceiveContext{message: testpb.TestMessage_builder{Priority: 5}.Build()}))
+		require.NoError(t, enqueueContext(mailbox, &ReceiveContext{message: testpb.TestMessage_builder{Priority: 2}.Build()}))
 		require.EqualValues(t, 3, mailbox.Len())
 
-		require.EqualValues(t, 5, mailbox.Dequeue().Message().(*testpb.TestMessage).GetPriority())
-		require.EqualValues(t, 2, mailbox.Dequeue().Message().(*testpb.TestMessage).GetPriority())
-		require.EqualValues(t, 1, mailbox.Dequeue().Message().(*testpb.TestMessage).GetPriority())
+		require.EqualValues(t, 5, dequeueContext(mailbox).Message().(*testpb.TestMessage).GetPriority())
+		require.EqualValues(t, 2, dequeueContext(mailbox).Message().(*testpb.TestMessage).GetPriority())
+		require.EqualValues(t, 1, dequeueContext(mailbox).Message().(*testpb.TestMessage).GetPriority())
 		require.True(t, mailbox.IsEmpty())
 	})
 
@@ -54,24 +54,24 @@ func TestUnboundedStablePriorityMailbox(t *testing.T) {
 		high1 := &ReceiveContext{message: testpb.TestMessage_builder{Priority: 5}.Build()}
 		high2 := &ReceiveContext{message: testpb.TestMessage_builder{Priority: 5}.Build()}
 
-		require.NoError(t, mailbox.Enqueue(low1))
-		require.NoError(t, mailbox.Enqueue(low2))
-		require.NoError(t, mailbox.Enqueue(high1))
-		require.NoError(t, mailbox.Enqueue(low3))
-		require.NoError(t, mailbox.Enqueue(high2))
+		require.NoError(t, enqueueContext(mailbox, low1))
+		require.NoError(t, enqueueContext(mailbox, low2))
+		require.NoError(t, enqueueContext(mailbox, high1))
+		require.NoError(t, enqueueContext(mailbox, low3))
+		require.NoError(t, enqueueContext(mailbox, high2))
 
 		// higher priority first, arrival order preserved within each priority
-		require.Same(t, high1, mailbox.Dequeue())
-		require.Same(t, high2, mailbox.Dequeue())
-		require.Same(t, low1, mailbox.Dequeue())
-		require.Same(t, low2, mailbox.Dequeue())
-		require.Same(t, low3, mailbox.Dequeue())
+		require.Same(t, high1.message, dequeueContext(mailbox).Message())
+		require.Same(t, high2.message, dequeueContext(mailbox).Message())
+		require.Same(t, low1.message, dequeueContext(mailbox).Message())
+		require.Same(t, low2.message, dequeueContext(mailbox).Message())
+		require.Same(t, low3.message, dequeueContext(mailbox).Message())
 		require.True(t, mailbox.IsEmpty())
 	})
 
 	t.Run("With empty mailbox returning nil", func(t *testing.T) {
 		mailbox := NewUnboundedStablePriorityMailbox(highestPriority)
-		require.Nil(t, mailbox.Dequeue())
+		require.Nil(t, dequeueContext(mailbox))
 		require.Zero(t, mailbox.Len())
 		mailbox.Dispose()
 	})
@@ -89,7 +89,7 @@ func TestUnboundedStablePriorityMailbox(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				for range perProducer {
-					require.NoError(t, mailbox.Enqueue(&ReceiveContext{message: testpb.TestMessage_builder{Priority: 1}.Build()}))
+					require.NoError(t, enqueueContext(mailbox, &ReceiveContext{message: testpb.TestMessage_builder{Priority: 1}.Build()}))
 				}
 			}()
 		}
@@ -98,7 +98,7 @@ func TestUnboundedStablePriorityMailbox(t *testing.T) {
 		require.EqualValues(t, producers*perProducer, mailbox.Len())
 
 		count := 0
-		for mailbox.Dequeue() != nil {
+		for dequeueContext(mailbox) != nil {
 			count++
 		}
 

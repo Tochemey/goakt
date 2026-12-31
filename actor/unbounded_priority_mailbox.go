@@ -23,7 +23,6 @@
 package actor
 
 import (
-	hp "container/heap"
 	"sync"
 	"sync/atomic"
 )
@@ -32,52 +31,13 @@ import (
 // determines the priority of two messages
 type PriorityFunc func(msg1, msg2 any) bool
 
-// heap implements the standard heap.Interface
-type heap struct {
-	items        []*ReceiveContext
-	priorityFunc PriorityFunc
-}
-
-// enforce compilation error
-var _ hp.Interface = (*heap)(nil)
-
-func (h *heap) Len() int {
-	return len(h.items)
-}
-
-func (h *heap) Push(x any) {
-	h.items = append(h.items, x.(*ReceiveContext))
-}
-
-func (h *heap) Less(i, j int) bool {
-	return h.priorityFunc(
-		h.items[i].Message(),
-		h.items[j].Message(),
-	)
-}
-
-// Pop is called after the first element is swapped with the last
-// so return the last element and resize the slice
-func (h *heap) Pop() any {
-	last := len(h.items) - 1
-	element := h.items[last]
-	h.items[last] = nil
-	h.items = h.items[:last]
-	return element
-}
-
-func (h *heap) Swap(i, j int) {
-	h.items[i], h.items[j] = h.items[j], h.items[i]
-}
-
-// UnboundedPriorityMailBox is an unbounded priority queue, a binary heap from
-// the standard library's container/heap. A heap is not stable: messages the
-// priority function ranks equally come out in no particular order. Use
-// UnboundedStablePriorityMailbox when equal priorities must keep their
+// UnboundedPriorityMailBox is an unbounded priority queue, a binary heap. A heap is
+// not stable: messages the priority function ranks equally come out in no particular
+// order. Use UnboundedStablePriorityMailbox when equal priorities must keep their
 // arrival order.
 type UnboundedPriorityMailBox struct {
-	heap   *heap
-	lock   *sync.RWMutex
+	heap   priorityHeap
+	lock   sync.Mutex
 	length int64
 }
 
@@ -86,40 +46,30 @@ var _ Mailbox = (*UnboundedPriorityMailBox)(nil)
 
 // NewUnboundedPriorityMailBox creates an instance of UnboundedPriorityMailBox
 func NewUnboundedPriorityMailBox(priorityFunc PriorityFunc) *UnboundedPriorityMailBox {
-	h := &heap{
-		items:        make([]*ReceiveContext, 0),
-		priorityFunc: priorityFunc,
-	}
-
-	hp.Init(h)
-
-	return &UnboundedPriorityMailBox{
-		heap: h,
-		lock: &sync.RWMutex{},
-	}
+	return &UnboundedPriorityMailBox{heap: priorityHeap{priorityFunc: priorityFunc}}
 }
 
 // Enqueue places the given value in the mailbox. It always returns nil.
-func (q *UnboundedPriorityMailBox) Enqueue(msg *ReceiveContext) error {
+func (q *UnboundedPriorityMailBox) Enqueue(msg Envelope) error {
 	q.lock.Lock()
-	hp.Push(q.heap, msg)
+	q.heap.push(msg)
 	q.lock.Unlock()
 	atomic.AddInt64(&q.length, 1)
 	return nil
 }
 
-// Dequeue takes the mail from the mailbox based upon the priority function
-// defined when initializing the mailbox
-func (q *UnboundedPriorityMailBox) Dequeue() (msg *ReceiveContext) {
+// Dequeue returns the message of the highest priority; ok is false when the mailbox
+// is empty.
+func (q *UnboundedPriorityMailBox) Dequeue() (msg Envelope, ok bool) {
 	// to avoid overflow
 	if q.IsEmpty() {
-		return nil
+		return Envelope{}, false
 	}
 	q.lock.Lock()
-	msg = hp.Pop(q.heap).(*ReceiveContext)
+	msg, ok = q.heap.pop()
 	q.lock.Unlock()
 	atomic.AddInt64(&q.length, -1)
-	return msg
+	return msg, ok
 }
 
 // IsEmpty returns true when the mailbox is empty

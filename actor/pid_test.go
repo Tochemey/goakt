@@ -41,6 +41,7 @@ import (
 	"go.opentelemetry.io/otel"
 	noopmetric "go.opentelemetry.io/otel/metric/noop"
 	"go.uber.org/atomic"
+	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/tochemey/goakt/v4/breaker"
@@ -91,14 +92,9 @@ func TestReceive(t *testing.T) {
 		// let us send 10 messages to the actor
 		count := 10
 		for range count {
-			receiveContext := &ReceiveContext{
-				ctx:     ctx,
-				message: new(testpb.TestSend),
-				sender:  actorSystem.NoSender(),
-				self:    pid,
-			}
+			envelope := newTellEnvelope(ctx, actorSystem.NoSender(), new(testpb.TestSend))
 
-			pid.doReceive(receiveContext)
+			pid.doReceive(envelope)
 		}
 
 		pause.For(500 * time.Millisecond)
@@ -4539,9 +4535,7 @@ func TestPassivationRaces(t *testing.T) {
 		require.Eventually(t, func() bool { return pid.ProcessedCount() >= 1 }, time.Second, 10*time.Millisecond)
 
 		// a sender that enqueued and lost the race to schedule the actor
-		receiveContext := getContext(pid.ctxShard)
-		receiveContext.build(ctx, actorSystem.NoSender(), pid, new(testpb.TestSend), true)
-		require.NoError(t, pid.mailbox.Enqueue(receiveContext))
+		require.NoError(t, enqueueTell(pid.mailbox, ctx, actorSystem.NoSender(), new(testpb.TestSend)))
 
 		require.False(t, pid.tryPassivation("test"))
 		require.True(t, pid.IsRunning())
@@ -7049,15 +7043,10 @@ func TestPIDDoReceiveDuringShutdown(t *testing.T) {
 
 		// Create a user message (non-system message)
 		userMessage := new(testpb.TestSend)
-		receiveContext := &ReceiveContext{
-			ctx:     ctx,
-			message: userMessage,
-			sender:  sys.NoSender(),
-			self:    pid,
-		}
+		envelope := newTellEnvelope(ctx, sys.NoSender(), userMessage)
 
 		// Attempt to receive user message during shutdown
-		pid.doReceive(receiveContext)
+		pid.doReceive(envelope)
 
 		// Restore original system immediately to avoid issues
 		pid.fieldsLocker.Lock()
@@ -7133,16 +7122,11 @@ func TestPIDDoReceiveDuringShutdown(t *testing.T) {
 		}
 
 		for _, sysMsg := range systemMessages {
-			receiveContext := &ReceiveContext{
-				ctx:     ctx,
-				message: sysMsg,
-				sender:  sys.NoSender(),
-				self:    pid,
-			}
+			envelope := newTellEnvelope(ctx, sys.NoSender(), sysMsg)
 
 			// System messages should be allowed through (no panic, no error)
 			require.NotPanics(t, func() {
-				pid.doReceive(receiveContext)
+				pid.doReceive(envelope)
 			}, "System message %T should be allowed during shutdown", sysMsg)
 		}
 	})
@@ -7172,16 +7156,11 @@ func TestPIDDoReceiveDuringShutdown(t *testing.T) {
 
 		// Create a user message
 		userMessage := new(testpb.TestSend)
-		receiveContext := &ReceiveContext{
-			ctx:     ctx,
-			message: userMessage,
-			sender:  sys.NoSender(),
-			self:    pid,
-		}
+		envelope := newTellEnvelope(ctx, sys.NoSender(), userMessage)
 
 		// User message should be accepted normally
 		initialCount := pid.ProcessedCount()
-		pid.doReceive(receiveContext)
+		pid.doReceive(envelope)
 
 		// Wait for message to be processed
 		pause.For(500 * time.Millisecond)
@@ -9337,7 +9316,7 @@ func TestMailboxSize(t *testing.T) {
 		// growing backlog is exactly the case actor.mailbox.size exists to expose.
 		const backlog = 3
 		for range backlog {
-			pid.doReceive(toReceiveContext(ctx, actorSystem.NoSender(), pid, new(testpb.TestSend), true))
+			pid.doReceive(newTellEnvelope(ctx, actorSystem.NoSender(), new(testpb.TestSend)))
 		}
 
 		require.Eventually(t, func() bool {
@@ -9780,7 +9759,7 @@ func TestRestartReplaysReentrancyStash(t *testing.T) {
 
 	require.Eventually(t, func() bool {
 		state := requester.stashState.Load()
-		return state != nil && state.box.Len() == 2
+		return state != nil && state.size.Load() == 2
 	}, 2*time.Second, 10*time.Millisecond, "both messages must be stashed behind the pause")
 
 	require.NoError(t, requester.Restart(ctx))
@@ -9833,7 +9812,7 @@ func TestRestartKeepsExplicitStash(t *testing.T) {
 
 	require.Eventually(t, func() bool {
 		state := stasher.stashState.Load()
-		return state != nil && state.box.Len() == 2
+		return state != nil && state.size.Load() == 2
 	}, 2*time.Second, 10*time.Millisecond, "both messages must be stashed")
 
 	require.NoError(t, stasher.Restart(ctx))
@@ -9851,7 +9830,7 @@ func TestRestartKeepsExplicitStash(t *testing.T) {
 
 	state := stasher.stashState.Load()
 	require.NotNil(t, state)
-	assert.EqualValues(t, 2, state.box.Len())
+	assert.EqualValues(t, 2, state.size.Load())
 }
 
 // TestRestartReplayKeepsOrderUnderRePause pins the order of the replay when
@@ -9895,7 +9874,7 @@ func TestRestartReplayKeepsOrderUnderRePause(t *testing.T) {
 	require.EqualValues(t, 1, <-events, "the first message pauses the requester")
 	require.Eventually(t, func() bool {
 		state := requester.stashState.Load()
-		return state != nil && state.box.Len() == messages-1
+		return state != nil && state.size.Load() == messages-1
 	}, 5*time.Second, 10*time.Millisecond, "every other message must be stashed behind the pause")
 
 	require.NoError(t, requester.Restart(ctx))
@@ -9950,7 +9929,7 @@ func TestRestartReplaysExplicitStashWithBlockingRequest(t *testing.T) {
 
 	require.Eventually(t, func() bool {
 		state := stasher.stashState.Load()
-		return state != nil && state.box.Len() == 2
+		return state != nil && state.size.Load() == 2
 	}, 2*time.Second, 10*time.Millisecond, "the explicit message and the paused one must both be stashed")
 
 	require.NoError(t, stasher.Restart(ctx))
@@ -9999,7 +9978,7 @@ func TestStopAbandonsStash(t *testing.T) {
 
 	require.Eventually(t, func() bool {
 		state := stasher.stashState.Load()
-		return state != nil && state.box.Len() == 2
+		return state != nil && state.size.Load() == 2
 	}, 2*time.Second, 10*time.Millisecond, "both messages must be stashed")
 
 	require.NoError(t, stasher.Shutdown(ctx))
@@ -10017,7 +9996,7 @@ func TestStopAbandonsStash(t *testing.T) {
 	require.Equal(t, "third", <-events)
 
 	require.Eventually(t, func() bool {
-		return stasher.stashState.Load().box.Len() == 1
+		return stasher.stashState.Load().size.Load() == 1
 	}, 2*time.Second, 10*time.Millisecond, "the new incarnation stashes into a buffer that holds only its own message")
 
 	select {
@@ -10027,76 +10006,210 @@ func TestStopAbandonsStash(t *testing.T) {
 	}
 }
 
-// TestPIDPutValue verifies the path that stores a Tell in the default mailbox
-// as values: what it stores, when it schedules the actor, and the messages it
-// leaves to the general path.
-func TestPIDPutValue(t *testing.T) {
+// TestPIDDeliverTell verifies the one path every Tell takes, on the default
+// mailbox, on each built-in one and on a user's own: what the mailbox is given,
+// when the actor is scheduled, and the messages that take the general path.
+func TestPIDDeliverTell(t *testing.T) {
 	sender := &PID{}
+	message := new(testpb.TestSend)
 
-	t.Run("stores the message and schedules the idle actor", func(t *testing.T) {
-		d := newDispatcher(2, dispatcherThroughput)
-		pid := newDispatchTestPID(d)
-		message := new(testpb.TestSend)
+	mailboxes := builtInMailboxes(4)
+	mailboxes["default"] = func() Mailbox { return nil }
+	mailboxes["user's own"] = func() Mailbox { return &MockCountingMailbox{BoundedMailbox: NewBoundedMailbox(4)} }
 
-		require.True(t, pid.putValue(context.Background(), sender, message, nil))
-		require.Equal(t, dispatchScheduled, pid.schedState.v.Load())
-		require.Equal(t, 1, d.readyQueue.globalLen())
+	for name, newMailbox := range mailboxes {
+		newPID := func(pool *dispatcher) *PID {
+			if mailbox := newMailbox(); mailbox != nil {
+				return newCustomMailboxTestPID(pool, mailbox)
+			}
 
-		received := pid.mailbox.Dequeue()
-		require.Same(t, &pid.embedded.context, received, "a value message is handed over in the turn context")
-		require.Same(t, message, received.Message())
-		require.Same(t, sender, received.Sender())
-		require.Same(t, pid, received.Self())
+			return newDispatchTestPID(pool)
+		}
+
+		t.Run(name+" stores the message and schedules the idle actor", func(t *testing.T) {
+			pool := newDispatcher(2, dispatcherThroughput)
+			pid := newPID(pool)
+
+			pid.deliverTell(context.Background(), sender, message, nil)
+			require.Equal(t, dispatchScheduled, pid.schedState.Load())
+			require.Equal(t, 1, pool.readyQueue.globalLen())
+
+			received := dequeueContext(pid.mailbox)
+			require.Same(t, message, received.Message())
+			require.Same(t, sender, received.Sender())
+			require.Nil(t, dequeueContext(pid.mailbox))
+		})
+
+		t.Run(name+" does not schedule an actor already scheduled", func(t *testing.T) {
+			pool := newDispatcher(2, dispatcherThroughput)
+			pid := newPID(pool)
+			require.True(t, pid.schedState.TrySchedule())
+
+			pid.deliverTell(context.Background(), sender, message, nil)
+			require.Zero(t, pool.readyQueue.globalLen())
+			require.False(t, pid.mailbox.IsEmpty())
+		})
+
+		t.Run(name+" detaches a cancelable context", func(t *testing.T) {
+			pid := newPID(newDispatcher(2, dispatcherThroughput))
+			ctx, cancel := context.WithCancel(context.WithValue(context.Background(), mailboxTestCtxKey{}, "v"))
+			pid.deliverTell(ctx, sender, message, nil)
+			cancel()
+
+			received := dequeueContext(pid.mailbox)
+			require.NoError(t, received.Context().Err())
+			require.Nil(t, received.Context().Done())
+			require.Equal(t, "v", received.Context().Value(mailboxTestCtxKey{}))
+		})
+
+		t.Run(name+" counts the message for the mailbox size metric", func(t *testing.T) {
+			pid := newPID(newDispatcher(2, dispatcherThroughput))
+			pid.metricsEnabled = true
+
+			pid.deliverTell(context.Background(), sender, message, nil)
+			require.Equal(t, int64(1), pid.mailboxEnqueued.Load())
+		})
+
+		t.Run(name+" leaves a control message to the system queue", func(t *testing.T) {
+			pid := newPID(newDispatcher(2, dispatcherThroughput))
+
+			pid.deliverTell(context.Background(), sender, new(PoisonPill), nil)
+			require.True(t, pid.mailbox.IsEmpty())
+			require.False(t, pid.systemQueue.isEmpty())
+			require.Equal(t, dispatchScheduled, pid.schedState.Load())
+		})
+
+		t.Run(name+" refuses a message while the system stops", func(t *testing.T) {
+			pid := newPID(newDispatcher(2, dispatcherThroughput))
+			system := &actorSystem{}
+			system.shuttingDown.Store(true)
+			pid.actorSystem = system
+
+			pid.deliverTell(context.Background(), sender, message, nil)
+			require.True(t, pid.mailbox.IsEmpty())
+			require.Equal(t, dispatchIdle, pid.schedState.Load())
+		})
+	}
+
+	t.Run("dead-letters a message the mailbox refuses", func(t *testing.T) {
+		system, ctx := newReentrancySystem(t)
+		consumer, err := system.Subscribe()
+		require.NoError(t, err)
+
+		mailbox := NewBoundedMailbox(2)
+		pid := spawnReentrancyActor(t, system, ctx, "refusing", func(*ReceiveContext) {}, WithMailbox(mailbox))
+		mailbox.Dispose()
+
+		pid.deliverTell(ctx, system.NoSender(), message, nil)
+		require.Eventually(t, func() bool {
+			for event := range consumer.Iterator() {
+				if letter, ok := event.Payload().(*Deadletter); ok && letter.Message() == any(message) {
+					return letter.Reason() == errors.ErrMailboxDisposed.Error()
+				}
+			}
+
+			return false
+		}, 2*time.Second, 5*time.Millisecond)
 	})
+}
 
-	t.Run("does not schedule an actor already scheduled", func(t *testing.T) {
-		d := newDispatcher(2, dispatcherThroughput)
-		pid := newDispatchTestPID(d)
-		require.True(t, pid.schedState.TrySchedule())
+// TestPIDDeliverTellDoesNotAllocate verifies that a Tell allocates nothing,
+// whichever mailbox the actor has.
+func TestPIDDeliverTellDoesNotAllocate(t *testing.T) {
+	mailboxes := builtInMailboxes(4)
+	mailboxes["default"] = func() Mailbox { return nil }
+	mailboxes["user's own"] = func() Mailbox { return &MockCountingMailbox{BoundedMailbox: NewBoundedMailbox(4)} }
 
-		require.True(t, pid.putValue(context.Background(), sender, new(testpb.TestSend), nil))
-		require.Zero(t, d.readyQueue.globalLen())
-		require.False(t, pid.mailbox.IsEmpty())
-	})
+	for name, newMailbox := range mailboxes {
+		t.Run(name, func(t *testing.T) {
+			pool := newDispatcher(2, dispatcherThroughput)
+			pid := newDispatchTestPID(pool)
+			if mailbox := newMailbox(); mailbox != nil {
+				pid = newCustomMailboxTestPID(pool, mailbox)
+			}
 
-	t.Run("detaches a cancelable context", func(t *testing.T) {
-		pid := newDispatchTestPID(newDispatcher(2, dispatcherThroughput))
-		ctx, cancel := context.WithCancel(context.WithValue(context.Background(), mailboxTestCtxKey{}, "v"))
-		require.True(t, pid.putValue(ctx, sender, new(testpb.TestSend), nil))
-		cancel()
+			require.True(t, pid.schedState.TrySchedule())
+			ctx, sender, message := context.Background(), &PID{}, new(testpb.TestSend)
+			sender.address = address.New("sender", "system", "127.0.0.1", 0)
+			sender.path = newPath(sender.address)
 
-		received := pid.mailbox.Dequeue()
-		require.NoError(t, received.Context().Err())
-		require.Nil(t, received.Context().Done())
-		require.Equal(t, "v", received.Context().Value(mailboxTestCtxKey{}))
-	})
+			require.Zero(t, testing.AllocsPerRun(1000, func() {
+				pid.deliverTell(ctx, sender, message, nil)
+				if _, ok := pid.mailbox.Dequeue(); !ok {
+					t.Fatal("the message is missing")
+				}
+			}))
+		})
+	}
+}
 
-	t.Run("counts the message for the mailbox size metric", func(t *testing.T) {
-		pid := newDispatchTestPID(newDispatcher(2, dispatcherThroughput))
-		pid.metricsEnabled = true
+// TestActorHandlesOneMessageAtATime verifies, on every mailbox, that an actor
+// never handles two messages at once and loses none, whether they are sent with
+// Tell or Ask, from outside or from the turns of other actors. The bounded
+// mailbox is smaller than the load, so its senders block, workers included: the
+// actor must still get a worker to make room (see readyQueue.endSearch).
+func TestActorHandlesOneMessageAtATime(t *testing.T) {
+	const (
+		senders  = 3
+		messages = 500
+	)
 
-		require.True(t, pid.putValue(context.Background(), sender, new(testpb.TestSend), nil))
-		require.Equal(t, int64(1), pid.mailboxEnqueued.Load())
-	})
+	mailboxes := builtInMailboxes(1 << 13)
+	mailboxes["BoundedMailbox"] = func() Mailbox { return NewBoundedMailbox(64) }
+	mailboxes["user's own"] = func() Mailbox { return &MockCountingMailbox{BoundedMailbox: NewBoundedMailbox(1 << 13)} }
+	mailboxes["default"] = func() Mailbox { return nil }
 
-	t.Run("leaves a control message to the general path", func(t *testing.T) {
-		d := newDispatcher(2, dispatcherThroughput)
-		pid := newDispatchTestPID(d)
+	for name, newMailbox := range mailboxes {
+		t.Run(name, func(t *testing.T) {
+			system, ctx := newReentrancySystem(t)
+			exclusive := &MockExclusiveActor{expected: 3 * senders * messages, done: make(chan struct{})}
 
-		require.False(t, pid.putValue(context.Background(), sender, new(PoisonPill), nil))
-		require.True(t, pid.mailbox.IsEmpty())
-		require.Equal(t, dispatchIdle, pid.schedState.v.Load())
-	})
+			var opts []SpawnOption
+			if mailbox := newMailbox(); mailbox != nil {
+				opts = append(opts, WithMailbox(mailbox))
+			}
 
-	t.Run("leaves every message to the general path while the system stops", func(t *testing.T) {
-		pid := newDispatchTestPID(newDispatcher(2, dispatcherThroughput))
-		system := &actorSystem{}
-		system.shuttingDown.Store(true)
-		pid.actorSystem = system
+			target, err := system.Spawn(ctx, "exclusive", exclusive, opts...)
+			require.NoError(t, err)
 
-		require.False(t, pid.putValue(context.Background(), sender, new(testpb.TestSend), nil))
-		require.True(t, pid.mailbox.IsEmpty())
-	})
+			var group errgroup.Group
+			for i := range senders {
+				relay := spawnReentrancyActor(t, system, ctx, fmt.Sprintf("relay-%d", i), func(rctx *ReceiveContext) {
+					if message, ok := rctx.Message().(*testpb.TestSend); ok {
+						rctx.Tell(target, message)
+					}
+				})
+
+				for _, send := range []func() error{
+					func() error { return Tell(ctx, target, new(testpb.TestSend)) },
+					func() error { return Tell(ctx, relay, new(testpb.TestSend)) },
+					func() error {
+						_, err := Ask(ctx, target, new(testpb.TestReply), 10*time.Second)
+						return err
+					},
+				} {
+					group.Go(func() error {
+						for range messages {
+							if err := send(); err != nil {
+								return err
+							}
+						}
+
+						return nil
+					})
+				}
+			}
+
+			require.NoError(t, group.Wait())
+			select {
+			case <-exclusive.done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the actor did not handle every message")
+			}
+
+			require.False(t, exclusive.overlapped.Load())
+		})
+	}
 }
 
 // TestPIDScheduleFrom verifies where an actor made ready by a send is
@@ -10132,6 +10245,138 @@ func TestPIDScheduleFrom(t *testing.T) {
 	})
 }
 
+// TestPIDTellToACustomMailbox verifies that a Tell to an idle actor with a
+// custom mailbox schedules it as one on the default mailbox: on the worker of
+// the sending turn, or on the dispatcher's shared queue without one.
+func TestPIDTellToACustomMailbox(t *testing.T) {
+	message := new(testpb.TestSend)
+
+	for name, newMailbox := range builtInMailboxes(4) {
+		t.Run(name+" from a turn", func(t *testing.T) {
+			pool := newDispatcher(2, dispatcherThroughput)
+			t.Cleanup(pool.signalStop)
+			recipient := newCustomMailboxTestPID(pool, newMailbox())
+
+			require.NoError(t, (&PID{}).tell(context.Background(), recipient, message, pool.workers[1]))
+			require.Same(t, recipient, pool.readyQueue.locals[1].popRunnext(), "the recipient is the turn worker's next actor")
+			require.Zero(t, pool.readyQueue.globalLen())
+			require.Equal(t, dispatchScheduled, recipient.schedState.Load())
+			require.Same(t, message, dequeueContext(recipient.mailbox).Message())
+		})
+
+		t.Run(name+" outside a turn", func(t *testing.T) {
+			pool := newDispatcher(2, dispatcherThroughput)
+			t.Cleanup(pool.signalStop)
+			recipient := newCustomMailboxTestPID(pool, newMailbox())
+
+			require.NoError(t, (&PID{}).tell(context.Background(), recipient, message, nil))
+			require.Equal(t, 1, pool.readyQueue.globalLen())
+			require.Same(t, message, dequeueContext(recipient.mailbox).Message())
+		})
+	}
+
+	t.Run("does not schedule an actor already scheduled", func(t *testing.T) {
+		pool := newDispatcher(2, dispatcherThroughput)
+		t.Cleanup(pool.signalStop)
+		recipient := newCustomMailboxTestPID(pool, NewUnboundedMailbox())
+		require.True(t, recipient.schedState.TrySchedule())
+
+		require.NoError(t, (&PID{}).tell(context.Background(), recipient, message, pool.workers[1]))
+		require.False(t, pool.readyQueue.locals[1].runnextSet.Load())
+		require.Zero(t, pool.readyQueue.globalLen())
+		require.EqualValues(t, 1, recipient.mailbox.Len())
+	})
+
+	t.Run("goes through the Enqueue of a type that wraps a built-in mailbox", func(t *testing.T) {
+		pool := newDispatcher(2, dispatcherThroughput)
+		t.Cleanup(pool.signalStop)
+		mailbox := &MockCountingMailbox{BoundedMailbox: NewBoundedMailbox(4)}
+		recipient := newCustomMailboxTestPID(pool, mailbox)
+
+		require.NoError(t, (&PID{}).tell(context.Background(), recipient, message, pool.workers[1]))
+		require.EqualValues(t, 1, mailbox.enqueued.Load())
+		require.Same(t, message, dequeueContext(mailbox).Message())
+	})
+
+	t.Run("hands a control message off instead", func(t *testing.T) {
+		pool := newDispatcher(2, dispatcherThroughput)
+		t.Cleanup(pool.signalStop)
+		recipient := newCustomMailboxTestPID(pool, NewUnboundedMailbox())
+
+		require.NoError(t, (&PID{}).tell(context.Background(), recipient, new(PoisonPill), pool.workers[1]))
+		require.False(t, pool.readyQueue.locals[1].runnextSet.Load())
+		require.Equal(t, 1, pool.readyQueue.globalLen())
+		require.True(t, recipient.mailbox.IsEmpty())
+		require.False(t, recipient.systemQueue.isEmpty())
+	})
+
+	t.Run("does not schedule the actor for a refused message", func(t *testing.T) {
+		pool := newDispatcher(2, dispatcherThroughput)
+		t.Cleanup(pool.signalStop)
+		mailbox := NewBoundedMailbox(2)
+		mailbox.Dispose()
+		recipient := newCustomMailboxTestPID(pool, mailbox)
+
+		require.NoError(t, (&PID{}).tell(context.Background(), recipient, message, pool.workers[1]))
+		require.False(t, pool.readyQueue.locals[1].runnextSet.Load())
+		require.Equal(t, dispatchIdle, recipient.schedState.Load())
+	})
+}
+
+// TestSendFromATurnHandsOffBeforeWaitingForRoom verifies that a Tell and an Ask
+// made from a turn into a full BoundedMailbox hand the actor the turn readied to
+// another worker before they wait: that actor may be the one that has to make
+// room.
+func TestSendFromATurnHandsOffBeforeWaitingForRoom(t *testing.T) {
+	t.Run("Tell", func(t *testing.T) {
+		pool := newDispatcher(2, dispatcherThroughput)
+		t.Cleanup(pool.signalStop)
+		mailbox := newFullBoundedMailbox(t)
+		recipient := newCustomMailboxTestPID(pool, mailbox)
+		sender := newDispatchTestPID(pool)
+		sender.turnWorker.Store(pool.workers[0])
+
+		var err error
+		returned := requireHandOffBeforeWaiting(t, pool, mailbox, func() {
+			err = sender.tell(context.Background(), recipient, new(testpb.TestSend), pool.workers[0])
+		})
+
+		requireReturns(t, returned)
+		require.NoError(t, err)
+		require.EqualValues(t, 2, mailbox.Len())
+	})
+
+	t.Run("Ask", func(t *testing.T) {
+		pool := newDispatcher(2, dispatcherThroughput)
+		t.Cleanup(pool.signalStop)
+		mailbox := newFullBoundedMailbox(t)
+		recipient := newCustomMailboxTestPID(pool, mailbox)
+		asker := newDispatchTestPID(pool)
+		asker.turnWorker.Store(pool.workers[0])
+
+		var reply any
+		var err error
+		returned := requireHandOffBeforeWaiting(t, pool, mailbox, func() {
+			reply, err = asker.Ask(context.Background(), recipient, new(testpb.TestReply), time.Minute)
+		})
+
+		// the message left over from the full mailbox comes out first
+		require.Eventually(t, func() bool {
+			received := dequeueContext(mailbox)
+			if received == nil || received.response == nil {
+				return false
+			}
+
+			received.response <- new(testpb.Reply)
+			return true
+		}, 5*time.Second, time.Millisecond)
+
+		requireReturns(t, returned)
+		require.NoError(t, err)
+		require.IsType(t, new(testpb.Reply), reply)
+	})
+}
+
 // TestPIDCurrentWorker verifies that the turn's worker reads as nil for a nil
 // PID and between turns.
 func TestPIDCurrentWorker(t *testing.T) {
@@ -10148,20 +10393,20 @@ func TestPIDCurrentWorker(t *testing.T) {
 
 // TestPIDTurnPublishesItsWorker verifies that a handler runs with its turn's
 // worker published, that the worker is cleared once the turn gives the actor
-// up, and that a Tell to a default-mailbox actor reaches the handler in the
-// actor's turn context rather than in a pooled one.
+// up, and that a Tell reaches the handler in that worker's
+// turn context rather than in a pooled one.
 func TestPIDTurnPublishesItsWorker(t *testing.T) {
 	sys, ctx := newReentrancySystem(t)
 
 	type observation struct {
-		worker      *worker
-		turnContext bool
+		worker  *worker
+		context *ReceiveContext
 	}
 
 	seen := make(chan observation, 1)
 	pid := spawnReentrancyActor(t, sys, ctx, "turn-worker", func(rctx *ReceiveContext) {
 		if _, ok := rctx.Message().(*testpb.TestSend); ok {
-			seen <- observation{worker: rctx.Self().currentWorker(), turnContext: rctx == &rctx.Self().embedded.context}
+			seen <- observation{worker: rctx.Self().currentWorker(), context: rctx}
 		}
 	})
 
@@ -10171,7 +10416,7 @@ func TestPIDTurnPublishesItsWorker(t *testing.T) {
 	case got := <-seen:
 		require.NotNil(t, got.worker, "a handler must see its turn's worker")
 		require.Same(t, pid.dispatcher, got.worker.dispatcher)
-		require.True(t, got.turnContext, "a Tell must arrive in the turn context")
+		require.Same(t, &got.worker.turnContext, got.context, "a Tell must arrive in its worker's turn context")
 	case <-time.After(5 * time.Second):
 		t.Fatal("the message was never handled")
 	}
@@ -10179,6 +10424,72 @@ func TestPIDTurnPublishesItsWorker(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return pid.schedState.v.Load() == dispatchIdle && pid.currentWorker() == nil
 	}, 5*time.Second, time.Millisecond, "the worker must be cleared when the turn ends")
+}
+
+// TestPIDTurnHandlesAnAskInTheTurnContext verifies, on every mailbox, that an Ask is
+// handled in the worker's turn context with its reply route, and that the Tell
+// after it finds none of that route left.
+func TestPIDTurnHandlesAnAskInTheTurnContext(t *testing.T) {
+	for name, newMailbox := range builtInMailboxes(4) {
+		t.Run(name, func(t *testing.T) {
+			d := newDispatcher(2, dispatcherThroughput)
+			pid, sender := newCustomMailboxTestPID(d, newMailbox()), newDispatchTestPID(d)
+			sender.address = address.New("sender", "system", "127.0.0.1", 0)
+			sender.path = newPath(sender.address)
+			pid.behaviorStack = newBehaviorStack()
+
+			handled := 0
+			pid.behaviorStack.Push(func(rctx *ReceiveContext) {
+				handled++
+				require.Same(t, &d.workers[0].turnContext, rctx)
+				require.Same(t, sender, rctx.Sender())
+				require.Same(t, pid, rctx.Self())
+
+				if _, ok := rctx.Message().(*testpb.TestReply); ok {
+					rctx.Response("answer")
+					return
+				}
+
+				require.Nil(t, rctx.response)
+				require.Zero(t, rctx.deadline)
+			})
+
+			ctx := context.Background()
+			ask, response := newAskEnvelope(ctx, sender, new(testpb.TestReply), askDeadline(ctx, time.Minute))
+			pid.doReceive(ask)
+			pid.runTurn(d.workers[0])
+			require.Equal(t, "answer", <-response)
+
+			pid.doReceive(newTellEnvelope(ctx, sender, new(testpb.TestSend)))
+			pid.runTurn(d.workers[0])
+			require.Equal(t, 2, handled)
+		})
+	}
+}
+
+// TestPIDTurnNamesItselfAsTheReceiver verifies that a message names the actor
+// that handles it even when its mailbox served another actor before.
+func TestPIDTurnNamesItselfAsTheReceiver(t *testing.T) {
+	for name, newMailbox := range builtInMailboxes(4) {
+		t.Run(name, func(t *testing.T) {
+			d := newDispatcher(2, dispatcherThroughput)
+			mailbox, sender := newMailbox(), newDispatchTestPID(d)
+			sender.address = address.New("sender", "system", "127.0.0.1", 0)
+			sender.path = newPath(sender.address)
+
+			for range 2 {
+				pid := newCustomMailboxTestPID(d, mailbox)
+				pid.behaviorStack = newBehaviorStack()
+
+				var self *PID
+				pid.behaviorStack.Push(func(rctx *ReceiveContext) { self = rctx.Self() })
+
+				pid.deliverTell(context.Background(), sender, new(testpb.TestSend), nil)
+				pid.runTurn(d.workers[0])
+				require.Same(t, pid, self)
+			}
+		})
+	}
 }
 
 // TestPIDYieldClearsTurnWorker verifies that a turn that spends its budget
@@ -10198,9 +10509,9 @@ func TestPIDYieldClearsTurnWorker(t *testing.T) {
 		handled++
 	})
 
-	mailbox := (*embeddedMailbox)(pid)
-	mailbox.put(context.Background(), nil, new(testpb.TestSend))
-	mailbox.put(context.Background(), nil, new(testpb.TestSend))
+	mailbox := pid.mailbox.(*UnboundedMailbox)
+	enqueueTell(mailbox, context.Background(), nil, new(testpb.TestSend))
+	enqueueTell(mailbox, context.Background(), nil, new(testpb.TestSend))
 	require.True(t, pid.schedState.TrySchedule())
 
 	waiting := NewMockSchedulable(1)
@@ -10238,9 +10549,9 @@ func TestPIDTurnAtBudgetExhaustion(t *testing.T) {
 			pause.For(time.Millisecond)
 		})
 
-		mailbox := (*embeddedMailbox)(pid)
+		mailbox := pid.mailbox.(*UnboundedMailbox)
 		for range 3 {
-			mailbox.put(context.Background(), nil, new(testpb.TestSend))
+			enqueueTell(mailbox, context.Background(), nil, new(testpb.TestSend))
 		}
 
 		require.True(t, pid.schedState.TrySchedule())
@@ -10278,9 +10589,9 @@ func TestPIDTurnAtBudgetExhaustion(t *testing.T) {
 			}
 		})
 
-		mailbox := (*embeddedMailbox)(pid)
+		mailbox := pid.mailbox.(*UnboundedMailbox)
 		for range 3 {
-			mailbox.put(context.Background(), nil, new(testpb.TestSend))
+			enqueueTell(mailbox, context.Background(), nil, new(testpb.TestSend))
 		}
 
 		require.True(t, pid.schedState.TrySchedule())
@@ -10305,10 +10616,11 @@ func TestPIDWithheldTurnTakenBackRepublishesItsWorker(t *testing.T) {
 	pid := newDispatchTestPID(d)
 	pid.behaviorStack = newBehaviorStack()
 
-	postStart := func() *ReceiveContext {
-		received := getContext(pid.ctxShard)
-		received.build(context.Background(), nil, pid, new(PostStart), true)
-		return received
+	armPostStart := func() {
+		received := getContext()
+		received.open(newTellEnvelope(context.Background(), nil, new(PostStart)), pid)
+		pid.postStart.Store(received)
+		pid.setState(controlPendingState, true)
 	}
 
 	var seen []*worker
@@ -10318,11 +10630,11 @@ func TestPIDWithheldTurnTakenBackRepublishesItsWorker(t *testing.T) {
 			// withhold the user messages and arm another PostStart, so the turn
 			// gives the actor up and takes it back for that PostStart
 			pid.setState(suspendedState, true)
-			pid.postStart.Store(postStart())
+			armPostStart()
 		}
 	})
 
-	pid.postStart.Store(postStart())
+	armPostStart()
 	require.True(t, pid.schedState.TrySchedule())
 
 	pid.runTurn(d.workers[0])

@@ -467,7 +467,7 @@ func TestRegisterMetricsObservesMailboxSize(t *testing.T) {
 	// entry point every sender funnels into.
 	const haltedBacklog = 2
 	for range haltedBacklog {
-		haltedPID.doReceive(toReceiveContext(ctx, sys.NoSender(), haltedPID, new(testpb.TestSend), true))
+		haltedPID.doReceive(newTellEnvelope(ctx, sys.NoSender(), new(testpb.TestSend)))
 	}
 
 	require.Eventually(t, func() bool {
@@ -542,7 +542,7 @@ func TestRegisterMetricsAggregatesMailboxSizePerKind(t *testing.T) {
 
 	const haltedBacklog = 2
 	for range haltedBacklog {
-		haltedPID.doReceive(toReceiveContext(ctx, sys.NoSender(), haltedPID, new(testpb.TestSend), true))
+		haltedPID.doReceive(newTellEnvelope(ctx, sys.NoSender(), new(testpb.TestSend)))
 	}
 
 	// a second kind whose only actor ends up suspended, so no member of it

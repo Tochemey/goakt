@@ -31,7 +31,7 @@ import (
 // senderBox wraps a per‑sender mailbox and an active flag to avoid duplicate
 // entries in the active senders queue.
 type senderBox struct {
-	mailbox Mailbox
+	mailbox *linkedQueue
 	active  atomic.Bool
 	pending int64
 }
@@ -98,8 +98,7 @@ func (as *activeSenders) dequeue() *senderBox {
 // prioritize raw throughput, prefer the lighter-weight UnboundedMailbox.
 //
 // The sub-queues are keyed by the sender's ID and are never removed: the
-// mailbox keeps one for every distinct sender it has ever seen, and an idle
-// sub-queue keeps its sender's last message until that sender sends again.
+// mailbox keeps one for every distinct sender it has ever seen.
 // An actor that hears from many short-lived senders, per-request actors or
 // remote clients, therefore grows for as long as it lives. All package-level
 // sends (actor.Tell, actor.Ask) come from NoSender and share one sub-queue.
@@ -152,7 +151,7 @@ func NewUnboundedFairMailbox() *UnboundedFairMailbox {
 // Concurrency
 //   - Safe for concurrent producers (many senders). Each sub‑queue is internally
 //     synchronized, and the active‑senders queue is an MPSC structure.
-func (m *UnboundedFairMailbox) Enqueue(msg *ReceiveContext) error {
+func (m *UnboundedFairMailbox) Enqueue(msg Envelope) error {
 	// derive sender key
 	key := deriveSenderKey(msg)
 	// load or create sender queue
@@ -160,8 +159,8 @@ func (m *UnboundedFairMailbox) Enqueue(msg *ReceiveContext) error {
 	if v, ok := m.senders.Load(key); ok {
 		sq = v.(*senderBox)
 	} else {
-		// use DefaultMailbox per sender (unbounded MPSC, thread‑safe)
-		nsq := &senderBox{mailbox: NewUnboundedMailbox()}
+		// use a linkedQueue per sender (unbounded MPSC, thread‑safe)
+		nsq := &senderBox{mailbox: newLinkedQueue()}
 		if actual, loaded := senderLoadOrStore(m, key, nsq); loaded {
 			sq = actual.(*senderBox)
 		} else {
@@ -169,14 +168,15 @@ func (m *UnboundedFairMailbox) Enqueue(msg *ReceiveContext) error {
 		}
 	}
 
-	_ = sq.mailbox.Enqueue(msg)
+	sq.mailbox.Enqueue(msg)
 	atomic.AddInt64(&m.length, 1)
+	atomic.AddInt64(&sq.pending, 1)
 
-	if pending := atomic.AddInt64(&sq.pending, 1); pending == 1 {
-		// transition from empty -> non-empty, try to activate sender
-		if sq.active.CompareAndSwap(false, true) {
-			m.active.enqueue(sq)
-		}
+	// The sender is activated by whichever producer finds it inactive, not only by
+	// the one that found its queue empty: the consumer may have deactivated it
+	// since, on finding a message that could not be taken yet.
+	if !sq.active.Load() && sq.active.CompareAndSwap(false, true) {
+		m.active.enqueue(sq)
 	}
 	return nil
 }
@@ -184,39 +184,42 @@ func (m *UnboundedFairMailbox) Enqueue(msg *ReceiveContext) error {
 // Dequeue fetches one message from the next active sender in round‑robin order.
 //
 // Semantics
-//   - Returns nil when there is currently no active sender.
+//   - ok is false when there is currently no active sender.
 //   - If a sender remains non‑empty after a pop, it is re‑enqueued to the tail of
 //     the active‑senders queue; otherwise it is marked inactive.
 //
 // Single consumer
 // - Must be called by exactly one goroutine (the actor’s receiver loop).
-func (m *UnboundedFairMailbox) Dequeue() (msg *ReceiveContext) {
+func (m *UnboundedFairMailbox) Dequeue() (msg Envelope, ok bool) {
 	sq := m.active.dequeue()
 	if sq == nil {
-		return nil
+		return Envelope{}, false
 	}
 
-	msg = sq.mailbox.Dequeue()
-	if msg == nil {
-		// per‑sender queue was drained concurrently; mark inactive
-		sq.active.Store(false)
-		return
+	msg, ok = sq.mailbox.Dequeue()
+	if !ok {
+		// A producer is still linking a message behind the one that is next. The
+		// sender stays active for as long as it has messages, or nothing would
+		// bring the actor back to them.
+		m.finalizeSender(sq, 0)
+		return Envelope{}, false
 	}
 
 	atomic.AddInt64(&m.length, -1)
 	remaining := atomic.AddInt64(&sq.pending, -1)
 	m.finalizeSender(sq, remaining)
-	return
+	return msg, true
 }
 
+// finalizeSender keeps sq active while it has messages, remaining of them when
+// the last one was taken, and deactivates it otherwise. A message that arrives
+// as it is deactivated activates it again, here or in Enqueue. remaining is
+// negative when the message was taken before its producer counted it; the count
+// is right again once the producer has.
 func (m *UnboundedFairMailbox) finalizeSender(sq *senderBox, remaining int64) {
 	if remaining > 0 {
 		m.active.enqueue(sq)
 		return
-	}
-
-	if remaining < 0 {
-		atomic.StoreInt64(&sq.pending, 0)
 	}
 
 	sq.active.Store(false)
@@ -247,6 +250,7 @@ func (m *UnboundedFairMailbox) Len() int64 {
 // will remain until dequeued or garbage‑collected.
 func (m *UnboundedFairMailbox) Dispose() {}
 
-func deriveSenderKey(rc *ReceiveContext) string {
-	return rc.Sender().ID()
+// deriveSenderKey returns the key of the sub-queue msg goes to.
+func deriveSenderKey(msg Envelope) string {
+	return msg.sender.ID()
 }

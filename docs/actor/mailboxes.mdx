@@ -20,13 +20,11 @@ pid, err := system.Spawn(ctx, "worker", actor,
     actor.WithMailbox(actor.NewBoundedMailbox(1024)))
 ```
 
-Without `WithMailbox`, the actor uses the default mailbox, a lock-free FIFO queue built into the actor itself (see
-[Unbounded FIFO](#unbounded-fifo)).
+Without `WithMailbox`, the actor uses an `UnboundedMailbox` (see [Unbounded FIFO](#unbounded-fifo)).
 
 ## Built-in mailboxes
 
-- **Default** (no `WithMailbox`): Capacity: Unbounded. Ordering: FIFO. On overflow: Grows.
-- **UnboundedMailbox**: Capacity: Unbounded. Ordering: FIFO. On overflow: Grows.
+- **UnboundedMailbox** (the default): Capacity: Unbounded. Ordering: FIFO. On overflow: Grows.
 - **UnboundedSegmentedMailbox**: Capacity: Unbounded. Ordering: FIFO. On overflow: Grows.
 - **UnboundedFairMailbox**: Capacity: Unbounded. Ordering: FIFO per sender, round-robin across senders. On overflow:
   Grows.
@@ -40,19 +38,15 @@ Without `WithMailbox`, the actor uses the default mailbox, a lock-free FIFO queu
 
 ### Unbounded FIFO
 
-- **The default mailbox** is a lock-free multi-producer, single-consumer queue with no capacity limit, built into the
-  actor. It never blocks and never drops. It stores each message in a slot of a fixed-size segment and reuses segments
-  once they are drained, so a `Tell` between local actors allocates nothing, and an actor that never receives a message
-  holds no segment. An actor that has received messages keeps its segment, about 2 KiB, while it lives, and one more
-  after a backlog of more than 32 messages. A sender that gets about a thousand messages ahead of the actor gives up
-  its processor for a moment once every 32 messages. An actor of similar speed then catches up and the mailbox stops
-  growing; the send still never waits for the actor, so a much slower actor accumulates messages as before. Use it
-  unless you have a reason not to.
-- **`UnboundedMailbox`** is the same kind of queue as a separate object: a lock-free multi-producer, single-consumer
-  linked list with no capacity limit. It never blocks and never drops.
-- **`UnboundedSegmentedMailbox`** stores messages in pooled, fixed-size array segments. It keeps the unbounded,
-  never-drop behavior but improves cache locality and holds steady-state allocations near zero, which helps actors under
-  sustained high throughput.
+- **`UnboundedMailbox`**, the default, is a lock-free multi-producer, single-consumer queue with no capacity limit. It
+  never blocks and never drops. It stores each message in a slot of a fixed-size segment and reuses segments once they
+  are drained, so a `Tell` between local actors with `context.Background()` allocates nothing unless the backlog grows.
+  An actor that never receives a message holds no segment. One that has received messages keeps its segment, 1.5 KiB at
+  most, while it lives, and up to 48 KiB of segments for the next backlog after a long one has passed. A sender that
+  gets about a thousand messages ahead of the actor gives up its processor for a moment once every 32 messages. An
+  actor of similar speed then catches up and the mailbox stops growing; the send still never waits for the actor, so a
+  much slower actor accumulates messages. Use it unless you have a reason not to.
+- **`UnboundedSegmentedMailbox`** is the same queue as `UnboundedMailbox` under its earlier name.
 - **`UnboundedFairMailbox`** gives each sender its own sub-queue and drains them round-robin, so a chatty sender cannot
   starve quieter ones. Messages from the same sender stay FIFO. Use it for multi-tenant actors or protocol handlers
   serving many clients.
@@ -67,7 +61,9 @@ Without `WithMailbox`, the actor uses the default mailbox, a lock-free FIFO queu
 - **`BoundedMailbox`** has a fixed capacity and applies blocking backpressure to local senders: when full, `Enqueue`
   blocks the producer until space frees. A message that arrives over remoting is never blocked: when the mailbox is
   full it is refused with `ErrMailboxFull` and routed to the dead-letter stream, because its producer is the
-  connection's inbound dispatcher and blocking it would stall every receiver sharing the connection.
+  connection's inbound dispatcher and blocking it would stall every receiver sharing the connection. Its capacity is
+  rounded up to the next power of two, with a minimum of two. The memory for the whole capacity, 64 bytes per message,
+  is allocated when the mailbox is created, and a `Tell` between local actors then allocates nothing.
 - **`NonBlockingBoundedMailbox`** has a fixed capacity and never blocks. Its capacity is rounded up to the next power of
   two. When full, `Enqueue` returns `ErrMailboxFull` and the runtime routes the excess message to the dead-letter
   stream.
@@ -110,8 +106,8 @@ pid, err := system.Spawn(ctx, "scheduler", actor,
 - **`BoundedPriorityMailbox`** and **`BoundedStablePriorityMailbox`** add a fixed capacity. When full, `Enqueue` returns
   `ErrMailboxFull` and the excess message is dead-lettered instead of blocking the producer.
 
-The priority mailboxes push onto a lock-free intake that the consumer drains before each dequeue, so `Enqueue` never
-contends with the consumer.
+`UnboundedPriorityMailBox` guards its heap with a lock. The other three put messages in a lock-free queue that the
+consumer empties into its heap before each dequeue, so `Enqueue` never contends with the consumer.
 
 <Note>
   When a bounded mailbox drops a message, the message is delivered to the dead-letter stream, where it can be observed.
@@ -120,7 +116,7 @@ contends with the consumer.
 
 ## Choosing a mailbox
 
-- Default to `UnboundedMailbox`; move to `UnboundedSegmentedMailbox` for throughput-heavy actors.
+- Default to `UnboundedMailbox`, which is what an actor gets without `WithMailbox`.
 - Need a memory ceiling? Use `NonBlockingBoundedMailbox` (drop to dead letters) or `BoundedMailbox` (block the
   producer).
 - Need fairness across senders? Use `UnboundedFairMailbox`.
@@ -135,9 +131,9 @@ Implement the `Mailbox` interface and pass it with `WithMailbox`:
 type Mailbox interface {
     // Enqueue pushes a message into the mailbox. It returns an error when
     // the mailbox is full.
-    Enqueue(msg *ReceiveContext) error
-    // Dequeue fetches the next message, or nil when the mailbox is empty.
-    Dequeue() (msg *ReceiveContext)
+    Enqueue(msg Envelope) error
+    // Dequeue fetches the next message; ok is false when the mailbox is empty.
+    Dequeue() (msg Envelope, ok bool)
     // IsEmpty returns true when the mailbox is empty.
     IsEmpty() bool
     // Len returns the number of buffered messages.
@@ -147,5 +143,9 @@ type Mailbox interface {
 }
 ```
 
-An implementation must be safe for many concurrent producers and exactly one consumer. Returning an error from `Enqueue`
+An `Envelope` is a message on its way to an actor. Store it and return it as it is: the runtime takes the sender and the
+context from it when it hands the message to the actor, which still receives a `ReceiveContext`. A mailbox that needs to
+look at the message, to order messages by priority for example, reads it with `msg.Message()`.
+
+An implementation must be safe for many concurrent producers and exactly one consumer, and `Dequeue` must not block. Returning an error from `Enqueue`
 routes the message to the dead-letter stream. Use the built-in mailboxes in `actor/` as a reference.

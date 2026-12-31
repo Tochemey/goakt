@@ -82,8 +82,8 @@ import (
 //	    }
 //	}
 type ReceiveContext struct {
-	// next is the intrusive mailbox link. Accessed atomically by the
-	// producer (Enqueue) and the single consumer (Dequeue). Kept as the
+	// next is the intrusive link of the system queue. Accessed atomically by
+	// the producers (push) and the single consumer (pop). Kept as the
 	// first field to isolate its cache line from the cold fields below
 	// under heavy producer contention.
 	next           unsafe.Pointer
@@ -113,25 +113,9 @@ type ReceiveContext struct {
 
 	// remoteHold, when non-nil, is the flow-control credit share held for
 	// this remote-originated message. It is released exactly once when the
-	// message reaches a terminal state: dequeued for dispatch, refused by a
-	// bounded mailbox, drained at actor teardown, or defensively on reset so
-	// a pooled context can never carry a live share.
+	// message reaches a terminal state: here when it is dequeued for dispatch,
+	// and in Envelope.discard when no actor will handle it.
 	remoteHold *inet.CreditShare
-
-	// remote reports that the message arrived over remoting. Its producer is
-	// then the connection's inbound dispatcher, which must never wait on one
-	// actor's mailbox: a BoundedMailbox refuses such a message when it is
-	// full instead of blocking, as it does for a local sender. Set once by
-	// the remote tell and remote ask handlers; remoteHold cannot stand in
-	// for it, because an ask, a chunked message or a lease-less path
-	// delivers without a hold.
-	remote bool
-
-	// poolShard is the context-pool shard this object belongs to, stamped
-	// once at allocation. Recycling always returns the object to its home
-	// shard, keeping every shard's population closed. Deliberately left
-	// out of reset() so the stamp survives reuse.
-	poolShard uint32
 }
 
 // Self returns the PID of the currently executing actor.
@@ -321,6 +305,10 @@ func (rctx *ReceiveContext) Become(behavior Behavior) {
 //
 // This is useful when the message cannot be handled under the current behavior
 // (e.g., waiting for some state or handshake). Messages are preserved in arrival order.
+//
+// A stashed Ask is answered when it is handled again: once it has been stashed,
+// Response does nothing for it in this handler. An Ask that was answered before
+// it was stashed is not answered a second time.
 //
 // Stash requires a stash buffer (enable via WithStashing or a stash-mode reentrancy
 // request); otherwise ErrStashBufferNotSet is recorded.
@@ -664,10 +652,7 @@ func (rctx *ReceiveContext) Forward(to *PID) {
 		return
 	}
 
-	receiveContext := getContext(to.ctxShard)
-	receiveContext.build(ctx, sender, to, message, true)
-	receiveContext.inheritReplyRoute(rctx)
-	to.doReceive(receiveContext)
+	to.doReceive(envelopeOf(ctx, rctx))
 }
 
 // ForwardTo forwards the current message to a named actor, preserving the original sender.
@@ -844,52 +829,6 @@ func (rctx *ReceiveContext) getError() error {
 	return rctx.err
 }
 
-// build initializes or reuses a ReceiveContext instance for internal dispatch.
-//
-// If async is true, the context is derived with context.WithoutCancel to prevent
-// premature cancellation during asynchronous forwarding and dispatch.
-func (rctx *ReceiveContext) build(ctx context.Context, from, to *PID, message any, async bool) *ReceiveContext {
-	rctx.sender = from
-	rctx.self = to
-	rctx.message = message
-
-	if async {
-		// Fast path: if the context is already non-cancelable (e.g. context.Background()),
-		// skip the allocation from context.WithoutCancel.
-		if ctx.Done() == nil {
-			rctx.ctx = ctx
-		} else {
-			rctx.ctx = context.WithoutCancel(ctx)
-		}
-		return rctx
-	}
-
-	rctx.responseClosed.Store(false)
-	rctx.ctx = ctx
-	rctx.response = getResponseChannel()
-	return rctx
-}
-
-// inheritReplyRoute gives a forwarded message the reply route of the message
-// it forwards, so that answering it answers the original Ask: the asker's
-// response channel, or the routed-reply metadata of an Ask that arrived over
-// remoting, and the moment the asker stops waiting. A message that is not an
-// Ask has no route to inherit and is left as built.
-func (rctx *ReceiveContext) inheritReplyRoute(from *ReceiveContext) {
-	if from.response != nil {
-		rctx.response = from.response
-		// The reply guard moves with the channel: the forwarding context can
-		// no longer reply, and this one can only if nobody has yet. At most
-		// one reply is ever written to a channel, which is what lets Ask
-		// return the channel to its pool once that reply is in hand.
-		rctx.responseClosed.Store(from.responseClosed.Swap(true))
-	}
-
-	rctx.requestID = from.requestID
-	rctx.requestReplyTo = from.requestReplyTo
-	rctx.deadline = from.deadline
-}
-
 // releaseRemoteHold grants back this message's flow-control credit share, if
 // any. Nil-safe and idempotent (the share's own release is a swap-to-zero),
 // so every terminal path may call it defensively. Teardown coverage does not
@@ -917,22 +856,20 @@ func (rctx *ReceiveContext) reset() {
 	rctx.requestReplyTo = nil
 	rctx.deadline = 0
 	rctx.deadlineScope = nil
-	rctx.remote = false
 
-	// responseClosed is not reset: build() overwrites it in the sync
-	// path, cloneContext() clears it for clones, and async (Tell) never
-	// reads it. Skipping the atomic store saves a handful of ns on the
-	// hot path.
+	// responseClosed is not reset: open sets it for a message that has a
+	// response channel, and nothing reads it for one that has none. Skipping the
+	// atomic store saves a handful of ns on the hot path.
 }
 
-// reuse readies the default mailbox's turn context for the next message a Tell
-// stored as values (see embeddedMailbox). Handling a message can set fields a
-// Tell never carries: an error, or the request metadata of an AsyncRequest.
-// Those are cleared only when set, because each pointer store costs a write
-// barrier while the garbage collector runs and the common case has none.
-func (rctx *ReceiveContext) reuse(ctx context.Context, from, self *PID, message any) {
-	if rctx.err != nil || rctx.response != nil || rctx.requestID != "" || rctx.requestReplyTo != nil ||
-		rctx.deadline != 0 || rctx.deadlineScope != nil || rctx.remoteHold != nil || rctx.remote {
+// open readies the context to hand msg to self. The worker's turn context is opened
+// for one message after another (see worker.turnContext). What only some messages
+// carry or leave behind is cleared only when set, because each pointer store costs a
+// write barrier while the garbage collector runs and a local Tell has none of it.
+// The fields tested stand for the others: a reply address comes with a request ID, a
+// deadline scope with a deadline, and dispatchOne has released a remote hold.
+func (rctx *ReceiveContext) open(msg Envelope, self *PID) {
+	if rctx.err != nil || rctx.response != nil || rctx.requestID != "" || rctx.deadline != 0 {
 		rctx.reset()
 	}
 
@@ -940,9 +877,28 @@ func (rctx *ReceiveContext) reuse(ctx context.Context, from, self *PID, message 
 		rctx.self = self
 	}
 
-	rctx.ctx = ctx
-	rctx.sender = from
-	rctx.message = message
+	rctx.sender = msg.sender
+	rctx.ctx = msg.context()
+
+	if routed, ok := msg.message.(*routedMessage); ok {
+		rctx.unwrap(routed)
+		return
+	}
+
+	rctx.message = msg.message
+}
+
+// unwrap takes the message and what came with it out of routed, and recycles
+// routed.
+func (rctx *ReceiveContext) unwrap(routed *routedMessage) {
+	rctx.message = routed.message
+	rctx.response = routed.response
+	rctx.responseClosed.Store(routed.responded)
+	rctx.requestID = routed.requestID
+	rctx.requestReplyTo = routed.requestReplyTo
+	rctx.deadline = routed.deadline
+	rctx.remoteHold = routed.remoteHold
+	routed.recycle()
 }
 
 // withoutCancel safely derives a non-cancelable context from the current context.

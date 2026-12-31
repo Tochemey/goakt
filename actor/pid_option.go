@@ -55,8 +55,8 @@ type pidSettings struct {
 	metricProvider *metric.Provider
 	// supervisor is skipped when nil; newPID then installs the default.
 	supervisor *supervisor.Supervisor
-	// mailbox is the custom mailbox, skipped when nil so that newPID
-	// embeds the default one.
+	// mailbox is the mailbox the spawn asked for, skipped when nil so that the
+	// PID keeps its default one.
 	mailbox Mailbox
 	// dispatcher is the worker pool that runs the actor's turns, skipped when
 	// nil so that the PID keeps the system's default pool.
@@ -103,7 +103,7 @@ func withDurableWorkQueue(queue DurableWorkQueue) pidOption {
 // withStash sets the actor's stash buffer
 func withStash() pidOption {
 	return func(pid *PID) {
-		pid.stashState.Store(&stashState{box: NewUnboundedMailbox()})
+		pid.stashState.Store(&stashState{box: newLinkedQueue()})
 	}
 }
 

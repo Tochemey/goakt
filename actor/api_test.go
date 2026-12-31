@@ -1080,3 +1080,40 @@ func TestResolveDispatch(t *testing.T) {
 		assert.Nil(t, from)
 	})
 }
+
+// BenchmarkTellContext compares a Tell sent with context.Background, whose envelope
+// holds only the message and its sender, with one whose context has to travel too
+// (see newTellEnvelope).
+func BenchmarkTellContext(b *testing.B) {
+	contexts := map[string]context.Context{
+		"background": context.Background(),
+		"value":      context.WithValue(context.Background(), mailboxTestCtxKey{}, "v"),
+	}
+
+	for _, name := range []string{"background", "value"} {
+		b.Run(name, func(b *testing.B) {
+			ctx := context.Background()
+			sys, err := NewActorSystem("bench", WithLogger(log.DiscardLogger))
+			require.NoError(b, err)
+			require.NoError(b, sys.Start(ctx))
+			b.Cleanup(func() { _ = sys.Stop(ctx) })
+
+			countdown := NewMockCountdownActor(b.N)
+			pid, err := sys.Spawn(ctx, "receiver", countdown, WithLongLived())
+			require.NoError(b, err)
+
+			sendCtx, message := contexts[name], new(testpb.TestSend)
+
+			b.ReportAllocs()
+			b.ResetTimer()
+
+			for range b.N {
+				if err := Tell(sendCtx, pid, message); err != nil {
+					b.Fatal(err)
+				}
+			}
+
+			<-countdown.done
+		})
+	}
+}

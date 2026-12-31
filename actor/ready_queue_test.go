@@ -520,29 +520,54 @@ func TestReadyQueueWakeSearcher(t *testing.T) {
 }
 
 // TestReadyQueueEndSearch verifies that a worker woken to search clears the
-// search when it takes work and passes the wake on only when more may be
-// waiting, and that a worker that was not woken leaves the search alone.
+// search when it takes work and passes the wake on only when an actor is still
+// waiting on some ring, and that a worker that was not woken leaves the search
+// alone.
 func TestReadyQueueEndSearch(t *testing.T) {
 	item := NewMockSchedulable(1)
 
-	t.Run("when more may be waiting", func(t *testing.T) {
-		rq := newReadyQueue(2)
-		go func() { _, _ = rq.take(1) }()
-		waitParked(t, rq, 1)
+	waiting := map[string]func(rq *readyQueue, s schedulable){
+		"on the ring of a sibling": func(rq *readyQueue, s schedulable) { rq.pushLocal(2, s) },
+		"on its own ring":          func(rq *readyQueue, s schedulable) { rq.pushLocal(0, s) },
+		"on the global ring":       func(rq *readyQueue, s schedulable) { rq.pushGlobal(s) },
+	}
+	for name, push := range waiting {
+		t.Run("when an actor waits "+name, func(t *testing.T) {
+			rq := newReadyQueue(3)
+			t.Cleanup(rq.close)
+			taken := make(chan schedulable, 1)
 
-		rq.searching.Store(true)
-		s, ok := rq.endSearch(item, true, true)
-		require.True(t, ok)
-		require.Same(t, item, s)
-		require.Eventually(t, func() bool { return rq.parkedCount() == 1 && !rq.searching.Load() }, 2*time.Second, time.Millisecond,
-			"the next searcher must be woken, find nothing and park again")
-		rq.close()
-	})
+			go func() {
+				s, _ := rq.take(1)
+				taken <- s
+			}()
+
+			waitParked(t, rq, 1)
+
+			// worker 0 is searching, so the push wakes nobody and counts on it,
+			// and then worker 0 takes another item, whose turn may block for ever
+			left := NewMockSchedulable(2)
+			rq.searching.Store(true)
+			push(rq, left)
+			rq.wakeSearcher()
+			require.Equal(t, 1, rq.parkedCount(), "a push during a search wakes nobody")
+
+			s, ok := rq.endSearch(item, true)
+			require.True(t, ok)
+			require.Same(t, item, s)
+			select {
+			case got := <-taken:
+				require.Same(t, left, got)
+			case <-time.After(2 * time.Second):
+				t.Fatal("the parked worker must be woken for the actor left waiting")
+			}
+		})
+	}
 
 	t.Run("when nothing more is waiting", func(t *testing.T) {
 		rq := newReadyQueue(2)
 		rq.searching.Store(true)
-		_, ok := rq.endSearch(item, true, false)
+		_, ok := rq.endSearch(item, true)
 		require.True(t, ok)
 		require.False(t, rq.searching.Load())
 	})
@@ -550,10 +575,40 @@ func TestReadyQueueEndSearch(t *testing.T) {
 	t.Run("when not woken", func(t *testing.T) {
 		rq := newReadyQueue(2)
 		rq.searching.Store(true)
-		_, ok := rq.endSearch(item, false, true)
+		_, ok := rq.endSearch(item, false)
 		require.True(t, ok)
 		require.True(t, rq.searching.Load())
 	})
+}
+
+// TestReadyQueueStealWakesForTheRest verifies that a worker which steals several
+// actors without having been woken to search wakes a parked sibling for those it
+// does not run at once: its next turn may block.
+func TestReadyQueueStealWakesForTheRest(t *testing.T) {
+	rq := newReadyQueue(3)
+	t.Cleanup(rq.close)
+	taken := make(chan schedulable, 1)
+
+	go func() {
+		s, _ := rq.take(2)
+		taken <- s
+	}()
+
+	waitParked(t, rq, 1)
+	for id := range 3 {
+		rq.pushLocal(1, NewMockSchedulable(id))
+	}
+
+	require.Equal(t, 1, rq.parkedCount(), "pushLocal wakes nobody")
+	_, ok := rq.take(0)
+	require.True(t, ok)
+
+	select {
+	case s := <-taken:
+		require.NotNil(t, s)
+	case <-time.After(2 * time.Second):
+		t.Fatal("the parked worker must be woken for the rest of what was stolen")
+	}
 }
 
 // TestReadyQueuePushWakesOneSearcher verifies the wake rule for a push: the
