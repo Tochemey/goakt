@@ -27,6 +27,9 @@ Without `WithStashing()`, calls to `Stash`, `Unstash`, or `UnstashAll` record `E
 
 Stashed messages are processed in FIFO order when unstashed.
 
+A stashed `Ask` is answered when it is handled again: `ctx.Response` does nothing in the handler that has stashed it. The
+asker keeps waiting meanwhile, up to its timeout. After the timeout, the message is no longer handled.
+
 ## When to use
 
 - **Behavior transitions**: Stash messages you cannot handle in the current behavior; unstash after switching.

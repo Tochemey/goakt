@@ -27,6 +27,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	gerrors "github.com/tochemey/goakt/v4/errors"
 )
 
 func TestSupervisionSignalAccessors(t *testing.T) {
@@ -45,10 +47,12 @@ func TestErrorTypeNil(t *testing.T) {
 	require.Equal(t, "nil", errorType(nil))
 }
 
+// TestErrorTypePointerAndValue verifies that an error is named after its type whether it
+// is a value or a pointer, a nil one included.
 func TestErrorTypePointerAndValue(t *testing.T) {
-	valueErr := MockSupervisionSignalError{}
-	require.Equal(t, errorType(valueErr), errorType(&valueErr))
+	require.Equal(t, "actor.MockSupervisionSignalError", errorType(MockSupervisionSignalError{}))
+	require.Equal(t, "errors.PanicError", errorType(new(gerrors.PanicError)))
 
-	var nilPtr *MockSupervisionSignalError
-	require.Equal(t, errorType(valueErr), errorType(nilPtr))
+	var nilPtr *gerrors.PanicError
+	require.Equal(t, "errors.PanicError", errorType(nilPtr))
 }

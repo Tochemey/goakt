@@ -49,9 +49,8 @@ type systemQueue struct {
 
 	// last is the message most recently handed to the consumer. Its next
 	// link carries the rest of the drained batch, oldest first. It is
-	// released on the following pop, exactly as the user mailbox releases the
-	// previous message on the next dequeue, and it is nil while the consumer
-	// holds nothing. Only the consumer writes it, but it is atomic because
+	// released on the following pop, and it is nil while the consumer holds
+	// nothing. Only the consumer writes it, but it is atomic because
 	// isEmpty may read it from a worker that has just given up the turn while
 	// the next owner is already popping; see isEmpty.
 	last atomic.Pointer[ReceiveContext]
@@ -76,10 +75,9 @@ func (x *systemQueue) push(ctx *ReceiveContext) {
 // a pop that returns nil releases it too, which is what keeps an idle actor
 // from pinning a context.
 //
-// runTurn calls pop before every user message, so the idle path, nothing
-// held and nothing pushed, is the hot one: it is two loads and no write,
-// because a write here would evict the line that producers read on every
-// message (the mailbox and actor system pointers share it).
+// A pop that finds nothing held and nothing pushed writes nothing: a write here
+// would evict the line that producers read on every message (the mailbox and actor
+// system pointers share it).
 func (x *systemQueue) pop() *ReceiveContext {
 	last := x.last.Load()
 	next := nextInBatch(last)

@@ -107,7 +107,7 @@ type embeddedGrainMailboxState struct {
 // embeddedGrainMailbox is the default user mailbox of a grain, run on the
 // segment pointers carried inside the process (mailboxHead and mailboxTail)
 // and on the state behind embedded. It is the same lock-free multi-producer,
-// single-consumer segmented queue as the actor's embeddedMailbox: messages are
+// single-consumer segmented queue as the actor's UnboundedMailbox: messages are
 // stored as values in fixed-size segments, the first segment is allocated on
 // the first message, a segment read to its end is rewound in place (see
 // rewind), and a longer backlog links further segments that the consumer keeps
@@ -285,7 +285,7 @@ func (x *embeddedGrainMailbox) claim() *grainMailboxSlot {
 // must load the tail and try again: the segment is no longer the tail, it was
 // full and has been extended since, or it was reused between the producer's
 // read of generation and its claim. The tail check comes after the read of
-// generation, for the reason given on embeddedMailbox.claimIn.
+// generation, for the reason given on UnboundedMailbox.claimIn.
 func (x *embeddedGrainMailbox) claimIn(segment *grainMailboxSegment, generation uint64) *grainMailboxSlot {
 	if x.mailboxTail.Load() != segment {
 		return nil
@@ -340,7 +340,7 @@ func (x *embeddedGrainMailbox) firstSegment() *grainMailboxSegment {
 
 // claimLink reports whether the caller links the segment after full: it must
 // be the first producer of generation to claim past the end of full; see
-// embeddedMailbox.claimLink.
+// UnboundedMailbox.claimLink.
 func (x *embeddedGrainMailbox) claimLink(full *grainMailboxSegment, generation uint64) bool {
 	for {
 		linked := full.linked.Load()

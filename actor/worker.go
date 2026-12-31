@@ -22,7 +22,11 @@
 
 package actor
 
-import "time"
+import (
+	"time"
+
+	"golang.org/x/sys/cpu"
+)
 
 // worker is a single goroutine in the dispatcher pool. It pulls
 // schedulable items from the ready queue and delegates processing to the
@@ -36,6 +40,13 @@ type worker struct {
 	// dispatcher owns this worker; back-reference gives access to the
 	// shared ready queue and throughput configuration.
 	dispatcher *dispatcher
+	// turnContext is what a handler is given for a message from its mailbox. The turn
+	// fills it from the message's Envelope. A worker runs one actor at a time and an
+	// actor handles one message at a time, so one per worker is enough.
+	turnContext ReceiveContext
+	// The turn writes turnContext for every message; the pad keeps that off the
+	// cache lines of the next worker.
+	_ cpu.CacheLinePad
 }
 
 // run is the worker's main loop. It exits cleanly when the dispatcher's

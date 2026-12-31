@@ -104,13 +104,13 @@ A grain has a user mailbox ([Chapter 6](chap-06.md)). Once it has a reentrancy s
 
 `enqueueMessage`, `dequeueMessage` and `mailboxEmpty` route to whichever the process has; the nil check on `boundedMailbox` is the switch (`actor/grain_pid.go`). The response queue is an unbounded `grainMailbox`, attached once and never removed ([Chapter 8, §8.6](chap-08.md#86-reentrancy-in-grains)).
 
-**The embedded mailbox** repeats the actor embedded design in the grain slot instead of sharing code, so grain changes never touch the actor hot path ([Chapter 6, §6.2](chap-06.md#62-the-default-mailbox)).
+**The embedded mailbox** repeats the design of the actor's default mailbox in the grain slot instead of sharing code, so grain changes never touch the actor hot path ([Chapter 6, §6.2](chap-06.md#62-the-default-mailbox)).
 
 `(*embeddedGrainMailbox)(pid)` is a pointer conversion that allocates nothing. Messages live in segments of `mailboxSegmentSlots` slots; producers claim slots with a fetch-and-add on the segment cursor.
 
 The turn rewinds a segment it has read to its end under the next generation. A longer backlog links further segments. The consumer keeps up to `mailboxSpareSegments` finished segments for the next links.
 
-The cursor, generation and link-marker helpers are the actor mailbox's (`cursorGeneration`, `cursorClaims`, `nextGenerationCursor` and `linkedInGeneration` in `actor/embedded_mailbox.go`). The head sits on the line the turn writes and the tail on the line producers read. Producers write the tail only when they link a segment.
+The cursor, generation and link-marker helpers are the actor mailbox's (`cursorGeneration`, `cursorClaims`, `nextGenerationCursor` and `linkedInGeneration` in `actor/unbounded_mailbox.go`). The head sits on the line the turn writes and the tail on the line producers read. Producers write the tail only when they link a segment.
 
 There is no length counter. `IsEmpty` reads slot states from the read index on, and `Len` counts claimed slots for tests and diagnostics only (`actor/embedded_grain_mailbox.go`).
 
@@ -129,7 +129,7 @@ Every other message (acknowledged tell, ask, envelope, timer tick or runtime pil
 - **EnqueueSystem** links whatever the capacity, counting the node first. It exists for the shutdown `PoisonPill`: a grain whose bounded mailbox is full still receives it, and user enqueues keep failing until the mailbox drains below capacity (`grainMailbox.EnqueueSystem` in `actor/grain_mailbox.go`).
 - **IsEmpty** is a length of zero.
 
-**One difference in the standalone mailbox.** Between a producer's swap and its link, the new node is the tail but is not yet reachable from the head. The embedded mailboxes, the actor's and the grain's, report empty during that window: a claimed slot that is not yet published holds no message. The standalone mailbox instead checks whether the head is also the tail: if not, a link is on its way, and `Dequeue` spins with `runtime.Gosched` until it lands (`grainMailbox.Dequeue` in `actor/grain_mailbox.go`). Reporting empty in that window is safe for the same reason as on an actor: the producer schedules the grain only after its enqueue returns ([Chapter 7, §7.2](chap-07.md#72-the-dispatch-state)).
+**One difference in the standalone mailbox.** Between a producer's swap and its link, the new node is the tail but is not yet reachable from the head. The segmented mailboxes, the actor's default one and the grain's embedded one, report empty during that window: a claimed slot that is not yet published holds no message. The standalone mailbox instead checks whether the head is also the tail: if not, a link is on its way, and `Dequeue` spins with `runtime.Gosched` until it lands (`grainMailbox.Dequeue` in `actor/grain_mailbox.go`). Reporting empty in that window is safe for the same reason as on an actor: the producer schedules the grain only after its enqueue returns ([Chapter 7, §7.2](chap-07.md#72-the-dispatch-state)).
 
 **Who releases a context.** As on actors, a dequeued context stays in use while the handler runs. On the standalone mailbox it is the new sentinel. The **next** `Dequeue` resets the previous sentinel and returns it to its home shard of the pool.
 
@@ -270,14 +270,14 @@ Every `GrainContext` comes from `grainContextPool`, a sharded free list kept apa
 |---|---|---|
 | Shards | the smallest power of two from 8 up that reaches twice `GOMAXPROCS`, capped at 128 | `contextShardCount` in `actor/context_pool.go` |
 | Slots per shard | 512 | `contextShardCapacity` in `actor/context_pool.go` |
-| Attempts under contention | 4, then allocate on `get` or drop on `put` | `poolSpinLimit` in `actor/context_pool.go` |
-| Ring | Vyukov's bounded multi-producer, multi-consumer queue, with a sequence number per cell: the actors' ring ([Chapter 8, §8.1](chap-08.md#the-pool)) with `*GrainContext` cells | `grainContextShard` in `actor/grain_context_pool.go` |
+| Attempts under contention | 4, then allocate on `get` or drop on `put` | `poolSpinLimit` in `actor/spare_ring.go` |
+| Ring | Vyukov's bounded multi-producer, multi-consumer queue, with a sequence number per cell: the design of the actors' ring ([Chapter 8, §8.1](chap-08.md#the-pool)) with `*GrainContext` cells | `grainContextShard` in `actor/grain_context_pool.go` |
 
-The three sizing constants belong to the actors' pool and size the grain rings too, so a change to any of them moves both pools and the two channel pools below. The pools share no rings, objects or counters: grains are spread over shards by their own round-robin counter, so an actor and a grain with the same shard number use different rings (`grainContextShardCounter` in `actor/grain_context_pool.go`).
+The sizing constants are shared: the two shard constants also size the rings of queue nodes (`envelopeNodeRings` in `actor/envelope_node.go`), and `poolSpinLimit` bounds every ring, so a change to any of them moves those too. The pools share no rings, objects or counters: grains are spread over their shards by their own round-robin counter (`grainContextShardCounter` in `actor/grain_context_pool.go`).
 
 **A shard per grain.** `newGrainPID` assigns each process a home shard, round-robin (`nextGrainContextShard` in `actor/grain_context_pool.go`). Every context built for that grain is taken from that shard with `getGrainContext(pid.ctxShard)`. A context records its home in `poolShard` on first allocation, keeps it across `reset`, and `put` always returns it there (`grainContextPoolShards.get` and `grainContextPoolShards.put` in `actor/grain_context_pool.go`). Grains with different home shards never contend on pool state; grains that share one contend on its cursors. Nothing is pre-allocated: a cold `get` is a plain allocation, and a full shard drops the context for the garbage collector.
 
-**No clones.** No grain path enqueues one context into a second queue, so the grain pool has no `cloneContext`. The mailbox link of a `GrainContext` is an `atomic.Pointer` rather than an `unsafe.Pointer` (`GrainContext` in `actor/grain_context.go`).
+**No clones.** No grain path enqueues one context into a second queue. The mailbox link of a `GrainContext` is an `atomic.Pointer` rather than an `unsafe.Pointer` (`GrainContext` in `actor/grain_context.go`).
 
 **Benchmarks.** `BenchmarkGrainAskParallel` (`benchmark/bench_grain_ask_parallel_test.go`) runs `GOMAXPROCS` askers, each on a grain of its own. `BenchmarkGrainAsk` (`benchmark/bench_grain_ask_test.go`) asks a single grain.
 

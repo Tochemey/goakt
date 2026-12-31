@@ -58,6 +58,9 @@ type pidState uint32
 //     when the actor is attached to the tree and published, in place of a
 //     watch edge in the tree, which would cost every actor a watcher entry
 //     and the death watch a watchee entry that nothing reads.
+//   - controlPendingState: a control message or a PostStart may be waiting. The
+//     turn reads the state for every message, so with this bit there it learns
+//     from one load that it has nothing but user messages to handle.
 const (
 	runningState pidState = 1 << iota
 	stoppingState
@@ -73,6 +76,7 @@ const (
 	restartingState
 	supervisionPendingState
 	deathWatchedState
+	controlPendingState
 )
 
 func (pid *PID) isStateSet(state pidState) bool {

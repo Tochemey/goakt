@@ -1525,26 +1525,15 @@ func deadlettersFor(consumer eventstream.Subscriber, receiverName string) []*Dea
 	return out
 }
 
-// newEmbeddedMailbox builds a standalone embedded mailbox wired exactly as
-// newPID wires a default actor's: an otherwise blank PID with its default
-// mailbox state, reinterpreted through (*embeddedMailbox).
-func newEmbeddedMailbox() *embeddedMailbox {
-	pid := &PID{}
-	pid.embedded = newEmbeddedMailboxState(pid)
-	return (*embeddedMailbox)(pid)
-}
-
-// embeddedMailboxMessage builds a context carrying message for the mailbox tests.
-func embeddedMailboxMessage(message any) *ReceiveContext {
+// mailboxMessage builds a context carrying message for the mailbox tests.
+func mailboxMessage(message any) *ReceiveContext {
 	return &ReceiveContext{message: message}
 }
 
 // newDispatchTestPID builds a running PID on the default mailbox, scheduled by
 // d, with no actor system: enough for a Tell to deliver into it and schedule it.
 func newDispatchTestPID(d *dispatcher) *PID {
-	pid := (*PID)(newEmbeddedMailbox())
-	pid.mailbox = (*embeddedMailbox)(pid)
-	pid.dispatcher = d
+	pid := &PID{mailbox: NewUnboundedMailbox(), dispatcher: d}
 	pid.setState(runningState, true)
 	return pid
 }
@@ -1555,6 +1544,23 @@ func newCustomMailboxTestPID(pool *dispatcher, mailbox Mailbox) *PID {
 	pid := &PID{mailbox: mailbox, dispatcher: pool}
 	pid.setState(runningState, true)
 	return pid
+}
+
+// builtInMailboxes returns a constructor for each mailbox a spawn option can
+// supply, by type name. The bounded ones hold capacity messages, a power of two.
+func builtInMailboxes(capacity int) map[string]func() Mailbox {
+	lowest := func(_, _ any) bool { return false }
+	return map[string]func() Mailbox{
+		"UnboundedMailbox":               func() Mailbox { return NewUnboundedMailbox() },
+		"UnboundedSegmentedMailbox":      func() Mailbox { return NewUnboundedSegmentedMailbox() },
+		"UnboundedFairMailbox":           func() Mailbox { return NewUnboundedFairMailbox() },
+		"UnboundedPriorityMailBox":       func() Mailbox { return NewUnboundedPriorityMailBox(lowest) },
+		"UnboundedStablePriorityMailbox": func() Mailbox { return NewUnboundedStablePriorityMailbox(lowest) },
+		"BoundedMailbox":                 func() Mailbox { return NewBoundedMailbox(capacity) },
+		"NonBlockingBoundedMailbox":      func() Mailbox { return NewNonBlockingBoundedMailbox(capacity) },
+		"BoundedPriorityMailbox":         func() Mailbox { return NewBoundedPriorityMailbox(capacity, lowest) },
+		"BoundedStablePriorityMailbox":   func() Mailbox { return NewBoundedStablePriorityMailbox(capacity, lowest) },
+	}
 }
 
 // requireHandOffBeforeWaiting runs send, which delivers from a turn on pool's
@@ -1580,7 +1586,7 @@ func requireHandOffBeforeWaiting(t *testing.T, pool *dispatcher, mailbox *Bounde
 	require.False(t, local.runnextSet.Load())
 	require.EqualValues(t, 2, mailbox.Len(), "the send must still be waiting")
 
-	require.NotNil(t, mailbox.Dequeue())
+	require.NotNil(t, dequeueContext(mailbox))
 	return returned
 }
 
@@ -1599,36 +1605,61 @@ func requireReturns(t *testing.T, returned <-chan struct{}) {
 func newFullBoundedMailbox(t *testing.T) *BoundedMailbox {
 	t.Helper()
 	mailbox := NewBoundedMailbox(2)
-	require.NoError(t, mailbox.Enqueue(&ReceiveContext{}))
-	require.NoError(t, mailbox.Enqueue(&ReceiveContext{}))
+	require.NoError(t, enqueueContext(mailbox, &ReceiveContext{}))
+	require.NoError(t, enqueueContext(mailbox, &ReceiveContext{}))
 	return mailbox
 }
 
-// embeddedMailboxGeneration returns the reuse generation of segment.
-func embeddedMailboxGeneration(segment *mailboxSegment) uint64 {
+// segmentGeneration returns the reuse generation of segment.
+func segmentGeneration(segment *mailboxSegment) uint64 {
 	return cursorGeneration(segment.cursor.Load())
+}
+
+// enqueueTell enqueues message as a local Tell from sender does (see
+// PID.deliverTell).
+func enqueueTell(mailbox Mailbox, ctx context.Context, sender *PID, message any) error {
+	return mailbox.Enqueue(newTellEnvelope(ctx, sender, message))
+}
+
+// enqueueRemote enqueues a message from sender that arrived over remoting.
+func enqueueRemote(mailbox Mailbox, sender *PID) error {
+	return mailbox.Enqueue(Envelope{sender: sender}.fromRemote(nil))
+}
+
+// enqueueContext enqueues the message of received, with its reply route if it has
+// one, as a stash or a forward does.
+func enqueueContext(mailbox Mailbox, received *ReceiveContext) error {
+	return mailbox.Enqueue(envelopeOf(received.ctx, received))
+}
+
+// dequeueContext takes the next message out of mailbox as the context an actor's
+// turn handles it in, nil when the mailbox is empty.
+func dequeueContext(mailbox Mailbox) *ReceiveContext {
+	msg, ok := mailbox.Dequeue()
+	if !ok {
+		return nil
+	}
+
+	received := new(ReceiveContext)
+	received.open(msg, nil)
+	return received
 }
 
 // requirePutReturns puts message on its own goroutine and fails the test when
 // the put has not returned within a second: a producer left waiting for a
 // segment link that nobody makes spins for ever.
-func requirePutReturns(t *testing.T, mailbox *embeddedMailbox, message any) {
+func requirePutReturns(t *testing.T, mailbox Mailbox, message any) {
 	t.Helper()
 
-	done := make(chan struct{})
-	go func() {
-		mailbox.put(context.Background(), nil, message)
-		close(done)
-	}()
+	done := make(chan error, 1)
+	go func() { done <- enqueueTell(mailbox, context.Background(), nil, message) }()
 
-	require.Eventually(t, func() bool {
-		select {
-		case <-done:
-			return true
-		default:
-			return false
-		}
-	}, time.Second, time.Millisecond, "the put is waiting for a segment link")
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("the put is waiting for a segment link")
+	}
 }
 
 // newEmbeddedGrainMailbox builds a standalone embedded grain mailbox wired
@@ -2253,12 +2284,8 @@ func lifecycleAttributes(records []attrObserveRecord, kind string) attribute.Set
 }
 
 // benchmarkMailboxThroughput measures single-consumer enqueue and dequeue cost.
-// Each context is drawn from the pool, exactly as the Tell path does, and a
-// batch is enqueued before it is drained. The mailbox recycles each drained
-// context back to the pool, so the steady state stays allocation free while
-// memory stays flat regardless of b.N. Drawing fresh contexts also respects the
-// priority intake, which links messages through the intrusive
-// ReceiveContext.next field and cannot hold the same node twice.
+// A batch is enqueued before it is drained, so the steady state stays
+// allocation free and memory stays flat regardless of b.N.
 func benchmarkMailboxThroughput(b *testing.B, mb Mailbox) {
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -2269,13 +2296,11 @@ func benchmarkMailboxThroughput(b *testing.B, mb Mailbox) {
 		}
 
 		for j := range n {
-			ctx := getContext(0)
-			ctx.message = benchMailboxPriorities[j%len(benchMailboxPriorities)]
-			_ = mb.Enqueue(ctx)
+			_ = mb.Enqueue(Envelope{message: benchMailboxPriorities[j%len(benchMailboxPriorities)]})
 		}
 
 		for range n {
-			mb.Dequeue()
+			_, _ = mb.Dequeue()
 		}
 	}
 	b.StopTimer()
@@ -2331,10 +2356,7 @@ func newRunningPIDWithReentrancy(t *testing.T, mode reentrancy.Mode, maxInFlight
 	d.start()
 	t.Cleanup(d.signalStop)
 
-	pid := &PID{
-		mailbox:    NewUnboundedMailbox(),
-		dispatcher: d,
-	}
+	pid := newCustomMailboxTestPID(d, NewUnboundedMailbox())
 	pid.reentrancy.Store(newReentrancyState(mode, maxInFlight))
 	pid.setState(runningState, true)
 	return pid
@@ -3754,10 +3776,10 @@ func nextHandled(t *testing.T, actor *MockLifecycleOrderActor) string {
 	}
 }
 
-// spareSegments returns the drained segments mailbox keeps for reuse, oldest
-// first: the ones the next links take, in that order.
-func spareSegments(mailbox *embeddedMailbox) []*mailboxSegment {
-	ring := mailbox.embedded.spares.Load()
+// spareSegments returns the drained segments a mailbox keeps in state for
+// reuse, oldest first: the ones the next links take, in that order.
+func spareSegments(state *UnboundedMailbox) []*mailboxSegment {
+	ring := state.spares.Load()
 	if ring == nil {
 		return nil
 	}
@@ -3771,8 +3793,8 @@ func spareSegments(mailbox *embeddedMailbox) []*mailboxSegment {
 }
 
 // firstSpare returns the spare the next link takes, or nil when there is none.
-func firstSpare(mailbox *embeddedMailbox) *mailboxSegment {
-	if spares := spareSegments(mailbox); len(spares) > 0 {
+func firstSpare(state *UnboundedMailbox) *mailboxSegment {
+	if spares := spareSegments(state); len(spares) > 0 {
 		return spares[0]
 	}
 

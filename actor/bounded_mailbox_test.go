@@ -39,22 +39,22 @@ import (
 
 func TestBoundedMailbox(t *testing.T) {
 	mailbox := NewBoundedMailbox(20)
-	assert.Nil(t, mailbox.Dequeue())
+	assert.Nil(t, dequeueContext(mailbox))
 	for range 20 {
-		require.NoError(t, mailbox.Enqueue(&ReceiveContext{}))
+		require.NoError(t, enqueueContext(mailbox, &ReceiveContext{}))
 	}
 	assert.False(t, mailbox.IsEmpty())
-	dequeue := mailbox.Dequeue()
+	dequeue := dequeueContext(mailbox)
 	require.NotNil(t, dequeue)
 	assert.EqualValues(t, 19, mailbox.Len())
 	counter := 19
 	for counter > 0 {
-		mailbox.Dequeue()
+		dequeueContext(mailbox)
 		counter--
 	}
 	assert.True(t, mailbox.IsEmpty())
 	mailbox.Dispose()
-	err := mailbox.Enqueue(&ReceiveContext{})
+	err := enqueueContext(mailbox, &ReceiveContext{})
 	require.ErrorIs(t, err, gerrors.ErrMailboxDisposed)
 }
 
@@ -64,26 +64,24 @@ func TestBoundedMailbox(t *testing.T) {
 // fails once the mailbox is disposed. TestBoundedMailboxEnqueueBlocksLocalSender
 // pins that a local sender still blocks.
 func TestBoundedMailboxEnqueueRemoteMessage(t *testing.T) {
-	remote := func() *ReceiveContext { return &ReceiveContext{remote: true} }
-
 	t.Run("With room", func(t *testing.T) {
 		mailbox := NewBoundedMailbox(2)
-		require.NoError(t, mailbox.Enqueue(remote()))
-		require.NoError(t, mailbox.Enqueue(remote()))
+		require.NoError(t, enqueueRemote(mailbox, nil))
+		require.NoError(t, enqueueRemote(mailbox, nil))
 		assert.EqualValues(t, 2, mailbox.Len())
 	})
 
 	t.Run("With a full mailbox", func(t *testing.T) {
 		mailbox := NewBoundedMailbox(2)
-		require.NoError(t, mailbox.Enqueue(&ReceiveContext{}))
-		require.NoError(t, mailbox.Enqueue(remote()))
+		require.NoError(t, enqueueContext(mailbox, &ReceiveContext{}))
+		require.NoError(t, enqueueRemote(mailbox, nil))
 
-		err := mailbox.Enqueue(remote())
+		err := enqueueRemote(mailbox, nil)
 		require.ErrorIs(t, err, gerrors.ErrMailboxFull)
 		assert.EqualValues(t, 2, mailbox.Len())
 
-		require.NotNil(t, mailbox.Dequeue())
-		require.NoError(t, mailbox.Enqueue(remote()))
+		require.NotNil(t, dequeueContext(mailbox))
+		require.NoError(t, enqueueRemote(mailbox, nil))
 		assert.EqualValues(t, 2, mailbox.Len())
 	})
 
@@ -91,7 +89,7 @@ func TestBoundedMailboxEnqueueRemoteMessage(t *testing.T) {
 		mailbox := NewBoundedMailbox(2)
 		mailbox.Dispose()
 
-		err := mailbox.Enqueue(remote())
+		err := enqueueRemote(mailbox, nil)
 		require.ErrorIs(t, err, gerrors.ErrMailboxDisposed)
 	})
 }
@@ -101,13 +99,13 @@ func TestBoundedMailboxEnqueueRemoteMessage(t *testing.T) {
 // consumer frees a slot.
 func TestBoundedMailboxEnqueueBlocksLocalSender(t *testing.T) {
 	mailbox := NewBoundedMailbox(2)
-	require.NoError(t, mailbox.Enqueue(&ReceiveContext{}))
-	require.NoError(t, mailbox.Enqueue(&ReceiveContext{}))
+	require.NoError(t, enqueueContext(mailbox, &ReceiveContext{}))
+	require.NoError(t, enqueueContext(mailbox, &ReceiveContext{}))
 
 	returned := make(chan error, 1)
 
 	go func() {
-		returned <- mailbox.Enqueue(&ReceiveContext{})
+		returned <- enqueueContext(mailbox, &ReceiveContext{})
 	}()
 
 	pause.For(100 * time.Millisecond)
@@ -118,7 +116,7 @@ func TestBoundedMailboxEnqueueBlocksLocalSender(t *testing.T) {
 	default:
 	}
 
-	require.NotNil(t, mailbox.Dequeue())
+	require.NotNil(t, dequeueContext(mailbox))
 
 	require.Eventually(t, func() bool {
 		select {
@@ -154,7 +152,7 @@ func TestBoundedMailboxEnqueueRemoteUnderContention(t *testing.T) {
 			defer wg.Done()
 
 			for range perSender {
-				_ = mailbox.Enqueue(&ReceiveContext{})
+				_ = enqueueContext(mailbox, &ReceiveContext{})
 			}
 		}()
 	}
@@ -162,7 +160,7 @@ func TestBoundedMailboxEnqueueRemoteUnderContention(t *testing.T) {
 	refused := 0
 
 	for range perSender {
-		if err := mailbox.Enqueue(&ReceiveContext{remote: true}); err != nil {
+		if err := enqueueRemote(mailbox, nil); err != nil {
 			refused++
 		}
 	}
@@ -173,40 +171,43 @@ func TestBoundedMailboxEnqueueRemoteUnderContention(t *testing.T) {
 	assert.EqualValues(t, (localSenders+1)*perSender, mailbox.Len())
 }
 
-// TestBoundedMailboxEnqueueFrom verifies the enqueue of a sender running a
-// turn: it hands the actor in the worker's run-next slot to another worker
-// before it waits for room, and only then. The dispatcher is not started, so
+// TestBoundedMailboxEnqueueFromATurn verifies the enqueue of a sender running a
+// turn: it hands the actor in the run-next slot of the sender's worker to another
+// worker before it waits for room, and only then. The dispatcher is not started, so
 // nothing else moves the actor out of the slot.
-func TestBoundedMailboxEnqueueFrom(t *testing.T) {
-	newTurnWorker := func(t *testing.T) (*worker, *localQueue) {
+func TestBoundedMailboxEnqueueFromATurn(t *testing.T) {
+	newSender := func(t *testing.T) (*PID, *localQueue) {
 		t.Helper()
 		pool := newDispatcher(2, dispatcherThroughput)
 		t.Cleanup(pool.signalStop)
 		turnWorker := pool.workers[0]
 		turnWorker.scheduleLocal(NewMockSchedulable(1))
-		return turnWorker, pool.readyQueue.locals[0]
+
+		sender := &PID{}
+		sender.turnWorker.Store(turnWorker)
+		return sender, pool.readyQueue.locals[0]
 	}
 
 	t.Run("With room the run-next slot is left alone", func(t *testing.T) {
-		turnWorker, local := newTurnWorker(t)
+		sender, local := newSender(t)
 		mailbox := NewBoundedMailbox(2)
 
-		require.NoError(t, mailbox.enqueueFrom(&ReceiveContext{}, turnWorker))
+		require.NoError(t, enqueueContext(mailbox, &ReceiveContext{sender: sender}))
 		require.EqualValues(t, 1, mailbox.Len())
 		require.True(t, local.runnextSet.Load())
 		require.Zero(t, local.length())
 	})
 
 	t.Run("With a full mailbox the slot is handed off before the wait", func(t *testing.T) {
-		turnWorker, local := newTurnWorker(t)
+		sender, local := newSender(t)
 		mailbox := NewBoundedMailbox(2)
-		require.NoError(t, mailbox.Enqueue(&ReceiveContext{}))
-		require.NoError(t, mailbox.Enqueue(&ReceiveContext{}))
+		require.NoError(t, enqueueContext(mailbox, &ReceiveContext{}))
+		require.NoError(t, enqueueContext(mailbox, &ReceiveContext{}))
 
 		returned := make(chan error, 1)
 
 		go func() {
-			returned <- mailbox.enqueueFrom(&ReceiveContext{}, turnWorker)
+			returned <- enqueueContext(mailbox, &ReceiveContext{sender: sender})
 		}()
 
 		require.Eventually(t, func() bool { return local.length() == 1 }, time.Second, time.Millisecond,
@@ -214,7 +215,7 @@ func TestBoundedMailboxEnqueueFrom(t *testing.T) {
 		require.False(t, local.runnextSet.Load())
 		require.Empty(t, returned, "the send must still be waiting for room")
 
-		require.NotNil(t, mailbox.Dequeue())
+		require.NotNil(t, dequeueContext(mailbox))
 
 		select {
 		case err := <-returned:
@@ -227,22 +228,22 @@ func TestBoundedMailboxEnqueueFrom(t *testing.T) {
 	})
 
 	t.Run("With a remote message a full mailbox refuses and hands off nothing", func(t *testing.T) {
-		turnWorker, local := newTurnWorker(t)
+		sender, local := newSender(t)
 		mailbox := NewBoundedMailbox(2)
-		require.NoError(t, mailbox.Enqueue(&ReceiveContext{}))
-		require.NoError(t, mailbox.Enqueue(&ReceiveContext{}))
+		require.NoError(t, enqueueContext(mailbox, &ReceiveContext{}))
+		require.NoError(t, enqueueContext(mailbox, &ReceiveContext{}))
 
-		err := mailbox.enqueueFrom(&ReceiveContext{remote: true}, turnWorker)
+		err := enqueueRemote(mailbox, sender)
 		require.ErrorIs(t, err, gerrors.ErrMailboxFull)
 		require.True(t, local.runnextSet.Load())
 	})
 
 	t.Run("With a disposed mailbox it fails and hands off nothing", func(t *testing.T) {
-		turnWorker, local := newTurnWorker(t)
+		sender, local := newSender(t)
 		mailbox := NewBoundedMailbox(2)
 		mailbox.Dispose()
 
-		require.ErrorIs(t, mailbox.enqueueFrom(&ReceiveContext{}, turnWorker), gerrors.ErrMailboxDisposed)
+		require.ErrorIs(t, enqueueContext(mailbox, &ReceiveContext{sender: sender}), gerrors.ErrMailboxDisposed)
 		require.True(t, local.runnextSet.Load())
 	})
 }
@@ -253,97 +254,78 @@ func TestBoundedMailboxCapacity(t *testing.T) {
 	for requested, capacity := range map[int]int{-1: 2, 0: 2, 1: 2, 2: 2, 3: 4, 10: 16, 16: 16} {
 		mailbox := NewBoundedMailbox(requested)
 		for range capacity {
-			require.NoError(t, mailbox.Enqueue(&ReceiveContext{remote: true}))
+			require.NoError(t, enqueueRemote(mailbox, nil))
 		}
 
-		require.ErrorIs(t, mailbox.Enqueue(&ReceiveContext{remote: true}), gerrors.ErrMailboxFull, "requested %d", requested)
+		require.ErrorIs(t, enqueueRemote(mailbox, nil), gerrors.ErrMailboxFull, "requested %d", requested)
 		require.EqualValues(t, capacity, mailbox.Len())
 	}
 }
 
-// TestBoundedMailboxPut verifies a message stored as values: it comes out in the
-// mailbox's own context with what the sender gave, in order with the messages
-// that travel in a context, and the slot keeps no reference to it.
-func TestBoundedMailboxPut(t *testing.T) {
+// TestBoundedMailboxStoresTheEnvelope verifies that a message comes out as it went
+// in, in order with the messages that travel in a context, and that the slot
+// keeps no reference to it.
+func TestBoundedMailboxStoresTheEnvelope(t *testing.T) {
 	ctx := context.WithValue(context.Background(), mailboxTestCtxKey{}, "v")
-	sender, self := &PID{}, &PID{}
+	sender := &PID{}
 
 	t.Run("hands the values over and clears the slot", func(t *testing.T) {
 		mailbox := NewBoundedMailbox(2)
-		require.NoError(t, mailbox.put(ctx, sender, self, "first", nil))
+		require.NoError(t, enqueueTell(mailbox, ctx, sender, "first"))
 
-		received := mailbox.Dequeue()
-		require.Same(t, &mailbox.turnContext, received)
+		received := dequeueContext(mailbox)
 		require.Equal(t, "first", received.Message())
 		require.Same(t, sender, received.Sender())
-		require.Same(t, self, received.Self())
 		require.Equal(t, "v", received.Context().Value(mailboxTestCtxKey{}))
-		require.Nil(t, mailbox.slots[0].message)
-		require.Nil(t, mailbox.slots[0].ctx)
-		require.Nil(t, mailbox.slots[0].sender)
+		require.Equal(t, Envelope{}, mailbox.slots[0].envelope)
 		require.True(t, mailbox.IsEmpty())
 	})
 
 	t.Run("keeps its order with enqueued contexts, lap after lap", func(t *testing.T) {
 		mailbox := NewBoundedMailbox(4)
 		for lap := range 10 {
-			require.NoError(t, mailbox.put(ctx, sender, self, lap, nil))
-			require.NoError(t, mailbox.Enqueue(&ReceiveContext{message: -lap}))
-			require.NoError(t, mailbox.put(ctx, sender, self, lap+100, nil))
+			require.NoError(t, enqueueTell(mailbox, ctx, sender, lap))
+			require.NoError(t, enqueueContext(mailbox, &ReceiveContext{message: -lap}))
+			require.NoError(t, enqueueTell(mailbox, ctx, sender, lap+100))
 
-			require.Equal(t, lap, mailbox.Dequeue().Message())
-			require.Equal(t, -lap, mailbox.Dequeue().Message())
-			require.Equal(t, lap+100, mailbox.Dequeue().Message())
-			require.Nil(t, mailbox.Dequeue())
+			require.Equal(t, lap, dequeueContext(mailbox).Message())
+			require.Equal(t, -lap, dequeueContext(mailbox).Message())
+			require.Equal(t, lap+100, dequeueContext(mailbox).Message())
+			require.Nil(t, dequeueContext(mailbox))
 		}
 	})
 
 	t.Run("fails on a disposed mailbox", func(t *testing.T) {
 		mailbox := NewBoundedMailbox(2)
 		mailbox.Dispose()
-		require.ErrorIs(t, mailbox.put(ctx, sender, self, "late", nil), gerrors.ErrMailboxDisposed)
+		require.ErrorIs(t, enqueueTell(mailbox, ctx, sender, "late"), gerrors.ErrMailboxDisposed)
 		require.True(t, mailbox.IsEmpty())
 	})
 
 	t.Run("allocates nothing", func(t *testing.T) {
 		require.EqualValues(t, 64, unsafe.Sizeof(boundedSlot{}), "a slot fills one cache line")
 		mailbox := NewBoundedMailbox(4)
+		msg := newTellEnvelope(ctx, sender, "message")
 		require.Zero(t, testing.AllocsPerRun(1000, func() {
-			_ = mailbox.put(ctx, sender, self, "message", nil)
-			_ = mailbox.Dequeue()
+			_ = mailbox.Enqueue(msg)
+			_, _ = mailbox.Dequeue()
 		}))
 	})
-}
-
-// TestBoundedMailboxRecyclesTheHeldContext verifies that a context handed out by
-// Dequeue stays intact until the next Dequeue, which resets it for reuse.
-func TestBoundedMailboxRecyclesTheHeldContext(t *testing.T) {
-	mailbox := NewBoundedMailbox(2)
-	message := &ReceiveContext{message: "held"}
-	require.NoError(t, mailbox.Enqueue(message))
-
-	require.Same(t, message, mailbox.Dequeue())
-	require.Equal(t, "held", message.message)
-	require.Same(t, message, mailbox.held)
-
-	require.Nil(t, mailbox.Dequeue())
-	require.Nil(t, mailbox.held)
-	require.Nil(t, message.message)
 }
 
 // TestBoundedMailboxDequeueSkipsAnUnpublishedSlot verifies that Dequeue does not
 // wait for a producer that has claimed a slot and not stored its message yet.
 func TestBoundedMailboxDequeueSkipsAnUnpublishedSlot(t *testing.T) {
 	mailbox := NewBoundedMailbox(2)
-	slot, position, err := mailbox.claim(false, nil)
+	slot, position, err := mailbox.claim(Envelope{})
 	require.NoError(t, err)
 
-	require.Nil(t, mailbox.Dequeue())
+	require.Nil(t, dequeueContext(mailbox))
 	require.False(t, mailbox.IsEmpty(), "a claimed slot counts, so the turn comes back for it")
 
-	slot.received = &ReceiveContext{message: "late"}
+	slot.envelope = Envelope{message: "late"}
 	slot.position.Store(position + 1)
-	require.Equal(t, "late", mailbox.Dequeue().Message())
+	require.Equal(t, "late", dequeueContext(mailbox).Message())
 }
 
 // TestBoundedMailboxDisposeUnblocksSenders verifies that senders waiting for room
@@ -352,8 +334,8 @@ func TestBoundedMailboxDisposeUnblocksSenders(t *testing.T) {
 	mailbox := newFullBoundedMailbox(t)
 	failures := make(chan error, 2)
 
-	go func() { failures <- mailbox.Enqueue(&ReceiveContext{}) }()
-	go func() { failures <- mailbox.put(context.Background(), nil, nil, "message", nil) }()
+	go func() { failures <- enqueueContext(mailbox, &ReceiveContext{}) }()
+	go func() { failures <- enqueueTell(mailbox, context.Background(), nil, "message") }()
 
 	pause.For(20 * time.Millisecond)
 	require.Empty(t, failures)
@@ -386,9 +368,9 @@ func TestBoundedMailboxConcurrentProducers(t *testing.T) {
 		go func() {
 			for sequence := range perProducer {
 				if message := (numbered{producer, sequence}); sequence%2 == 0 {
-					_ = mailbox.put(context.Background(), nil, nil, message, nil)
+					_ = enqueueTell(mailbox, context.Background(), nil, message)
 				} else {
-					_ = mailbox.Enqueue(&ReceiveContext{message: message})
+					_ = enqueueContext(mailbox, &ReceiveContext{message: message})
 				}
 			}
 		}()
@@ -398,7 +380,7 @@ func TestBoundedMailboxConcurrentProducers(t *testing.T) {
 	deadline := time.Now().Add(30 * time.Second)
 
 	for handled := 0; handled < producers*perProducer; {
-		received := mailbox.Dequeue()
+		received := dequeueContext(mailbox)
 		if received == nil {
 			require.True(t, time.Now().Before(deadline), "lost messages: %d handled", handled)
 			runtime.Gosched()

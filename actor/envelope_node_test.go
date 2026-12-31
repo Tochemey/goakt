@@ -23,62 +23,18 @@
 package actor
 
 import (
-	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
 
-func TestPriorityIntake(t *testing.T) {
-	t.Run("With empty intake draining to nil", func(t *testing.T) {
-		var s priorityIntake
-		require.Nil(t, s.drain())
-	})
+// TestNextEnvelopeNodeRing verifies that successive queues are spread over all the
+// rings.
+func TestNextEnvelopeNodeRing(t *testing.T) {
+	rings := make(map[*spareRing[envelopeNode]]struct{})
+	for range contextShardCount {
+		rings[nextEnvelopeNodeRing()] = struct{}{}
+	}
 
-	t.Run("With drain returning arrival order", func(t *testing.T) {
-		var s priorityIntake
-		a := &ReceiveContext{}
-		b := &ReceiveContext{}
-		c := &ReceiveContext{}
-
-		s.push(a)
-		s.push(b)
-		s.push(c)
-
-		var got []*ReceiveContext
-		for n := s.drain(); n != nil; n = chainNext(n) {
-			got = append(got, n)
-		}
-
-		require.Equal(t, []*ReceiveContext{a, b, c}, got)
-		// a second drain yields nothing
-		require.Nil(t, s.drain())
-	})
-
-	t.Run("With concurrent producers losing no message", func(t *testing.T) {
-		var s priorityIntake
-		const (
-			producers   = 8
-			perProducer = 1000
-		)
-
-		var wg sync.WaitGroup
-		wg.Add(producers)
-		for range producers {
-			go func() {
-				defer wg.Done()
-				for range perProducer {
-					s.push(&ReceiveContext{})
-				}
-			}()
-		}
-		wg.Wait()
-
-		count := 0
-		for n := s.drain(); n != nil; n = chainNext(n) {
-			count++
-		}
-
-		require.Equal(t, producers*perProducer, count)
-	})
+	require.Len(t, rings, int(contextShardCount))
 }

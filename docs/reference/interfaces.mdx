@@ -35,8 +35,8 @@ Required for virtual actors. See [Grains](/grains/overview#the-grain-interface).
 
 ```go Mailbox
 type Mailbox interface {
-    Enqueue(msg *ReceiveContext) error
-    Dequeue() *ReceiveContext
+    Enqueue(msg Envelope) error
+    Dequeue() (msg Envelope, ok bool)
     IsEmpty() bool
     Len() int64
     Dispose()

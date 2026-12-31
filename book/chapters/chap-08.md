@@ -5,6 +5,7 @@
 - [What you will learn](#what-you-will-learn)
 - [8.1 One object per message](#81-one-object-per-message)
   - [The pool](#the-pool)
+  - [Sending a message again](#sending-a-message-again)
 - [8.2 What a handler can do](#82-what-a-handler-can-do)
 - [8.3 Behaviours](#83-behaviours)
 - [8.4 The stash](#84-the-stash)
@@ -32,7 +33,7 @@
 ## What you will learn
 
 - What a `ReceiveContext` is, how long it lives, and why a handler must not keep it.
-- How contexts are pooled per actor, and when one is cloned instead of reused.
+- Where the context a handler gets comes from, and why no message costs an allocation for one.
 - What a handler can do through the context, grouped by purpose.
 - How behaviours are stored and switched, and when an actor's behaviour stack is emptied.
 - How the stash works, and where unstashed messages actually go.
@@ -48,57 +49,48 @@
 - the message, its sender, the receiving PID ([Chapter 4](chap-04.md)) and the sender's `context.Context`;
 - for an `Ask` ([Chapter 5, §5.3](chap-05.md#53-how-a-reply-gets-back)), a reply channel, a once-only guard on it, and the moment the asker stops waiting (its deadline, [§5.2](chap-05.md#52-what-a-message-carries));
 - for a request ([§8.5](#85-reentrancy-requests-that-do-not-block)), a correlation ID and where to route the reply;
-- the error recorded with `Err`, whether the message arrived over remoting ([Chapter 17](chap-17.md)) and the flow-control credit it holds ([§17.9](chap-17.md#179-the-remote-hold-registry)), and the pool shard the object belongs to.
+- the error recorded with `Err`, and the flow-control credit a remote message holds ([Chapter 17, §17.9](chap-17.md#179-the-remote-hold-registry)).
 
 `ReceiveContext.Context` returns the context stored on the object, except for an `Ask`. A `Tell` stores the sender's context without its cancellation. An `Ask` stores the sender's context as it is, and `Context` then derives from it a context that ends when the asker stops waiting (the ask timeout, or the deadline of the asker's own context if that comes first) or when `Receive` returns. When the asker's own deadline comes first, the asker's context is returned as it is, with no release function. The derived context is created on the first call of a turn, so a handler that never asks for it pays nothing (`ReceiveContext.Context` and `ReceiveContext.releaseDeadlineContext` in `actor/receive_context.go`; `askContext` in `actor/ask_deadline.go`).
 
-The same type is the mailbox node of the linked mailboxes: its first field, `next`, links it into one ([Chapter 6](chap-06.md)). That is why its lifetime is short and precise. The mailbox recycles a context on the dequeue *after* the one that returned it ([Chapter 6, §6.1](chap-06.md#61-the-contract)), and recycling clears every message field: `ReceiveContext.reset` in `actor/receive_context.go` leaves only the reply guard, which the next `build` or `cloneContext` clears, and the pool shard stamp. `recycleContext` also clears the `next` link.
+A message does not wait in a `ReceiveContext`. It waits in the mailbox as an `Envelope` ([Chapter 6, §6.1](chap-06.md#what-a-mailbox-stores)), and the turn fills a context from it just before it calls the handler (`ReceiveContext.open`). A worker runs one actor at a time and an actor handles one message at a time, so **each worker has one context**, its `turnContext` (`worker` in `actor/worker.go`), and uses it for every message it hands out.
 
-The default mailbox hands a `Tell` to the handler in the actor's own **turn context**, refilled for the next such message by `ReceiveContext.reuse`. `reuse` calls `reset` only when handling the previous message left something on the context (an error, a reply channel, request metadata, a deadline, a credit share, the remote flag) ([Chapter 6, §6.2](chap-06.md#62-the-default-mailbox)). Either way, a handler that stores the context, or passes it to a goroutine that outlives `Receive`, will find it reused for an unrelated message. Copy what you need out of it.
+`open` overwrites the message, the sender, the context and the actor. It calls `ReceiveContext.reset` first only when handling the previous message left something else behind: an error, a reply channel, request metadata or a deadline. A local `Tell` leaves none of these, so it does not pay for clearing them. A worker that finds no work clears its context before it parks, so that it does not keep the last actor and message from being collected (`newDispatcher` in `actor/dispatcher.go`).
+
+A handler that stores the context, or passes it to a goroutine that outlives `Receive`, will therefore find it filled with an unrelated message, possibly of another actor. Copy what you need out of it.
 
 `PreStart` and `PostStop` ([§4.4](chap-04.md#44-prestart-retries-and-the-timeout-that-is-not-one)) get a different and simpler type, `Context`: a `context.Context`, the actor system, the actor's name and its dependencies, with no message and no sending methods (`newContext` in `actor/context.go`).
 
 ```mermaid
 flowchart LR
-    S["Sender: getContext on the receiver's shard"] --> B["build: message, sender, reply channel"]
-    B --> D["doReceive: enqueue and schedule"]
-    D --> T["Turn: dispatchOne runs the handler"]
-    T --> N["Next dequeue: recycleContext"]
-    N --> P["Pool: put back on the home shard"]
-    P -.-> S
+    S["Sender: message, sender and context in an Envelope"] --> E["Mailbox: Enqueue"]
+    E --> D["Turn: Dequeue"]
+    D --> O["open: fill the worker's turnContext"]
+    O --> H["dispatchOne runs the handler"]
+    H -.->|"next message, same context"| D
 ```
 
 ### The pool
 
-Contexts come from a sharded pool (`contextPool` in `actor/context_pool.go`). Its comment records the design it replaced: one buffered channel shared by every actor in the process, whose lock serialized every sender and every worker. Profiling a pairwise Tell workload showed about 80% of CPU inside that channel, and aggregate throughput capped at roughly the rate of a single actor.
+An ordinary `Tell` uses no pool. What other messages need comes from these:
 
-The pool reuses contexts so the allocator stays off the hot path, takes no global lock, and keeps its memory bounded. It is a cache: under contention a `get` allocates and a `put` drops, so not every context is reused.
+- **What an `Ask`, a request or a remote message carries besides its message** travels in a `routedMessage` from a `sync.Pool` (`routedMessages` in `actor/routed_message.go`). `ReceiveContext.open` takes the fields out and recycles it at once.
+- **The reply channel of an `Ask`** comes from a per-processor pool of its own (`getResponseChannel` in `actor/pools.go`; [Chapter 5, §5.3](chap-05.md#53-how-a-reply-gets-back)). It goes back only when the reply is in hand and the timeout was stopped before it fired. A reply that arrives after the asker gave up lands in the abandoned channel and is dropped with it.
+- **The context of a control message or of `PostStart`** comes from `contextPool` (`actor/context_pool.go`). These two wait in the PID as a `ReceiveContext`, in the system queue or in their own slot ([Chapter 7, §7.4](chap-07.md#74-the-system-queue)), and go back once handled (`recycleContext`). The pool is not a `sync.Pool`: a spawn takes the context on one processor and the actor's first turn returns it on another, which made a spawn 3% slower with one.
 
-- **Shards.** There are at least twice `GOMAXPROCS` shards, a power of two between 8 and 128, so that a shard index is a bitmask (`contextShardCount` in `actor/context_pool.go`).
-- **A home shard per actor.** Every actor is given a home shard at spawn ([§4.3](chap-04.md#43-inside-newpid)), round-robin, so that concurrently active actors land on distinct shards (`newPID` in `actor/pid.go`; `nextContextShard` in `actor/context_pool.go`). A sender takes a context from the **receiver's** shard. Many actors share a shard, and two actors with the same home shard contend on its cursors.
-- **A home shard per context.** `get` stamps a newly allocated context with its shard in `poolShard`. `reset` keeps the stamp, and `put` returns a context to that shard whatever shard the caller was working with (`contextPoolShards.get` and `contextPoolShards.put` in `actor/context_pool.go`).
-- **Nothing waits.** `push` and `pop` make at most four attempts (`poolSpinLimit` in `actor/context_pool.go`). An empty or contended shard makes `get` allocate a new context; a full or contended one makes `put` leave the context to the garbage collector. The 512 slots of a shard bound the memory kept warm, not throughput (`contextShardCapacity` in `actor/context_pool.go`). The capacity must be a power of two, because positions are mapped to cells with a bitmask.
-- **`get` never returns nil.** Callers do not check. A `put` never blocks either: overflow is dropped.
+Grains have their own context type and pool ([Chapter 14, §14.5](chap-14.md#145-the-context-pool)).
 
-Each shard is Vyukov's bounded multi-producer, multi-consumer array queue (`contextShard` in `actor/context_pool.go`). Both sides have many goroutines: every mailbox that recycles a context puts into the shard, and every sender to an actor on the shard gets from it. No one goroutine owns a shard, so it cannot be single-consumer like a mailbox. Its two cursors, `enqueuePos` and `dequeuePos`, are separated by 64 bytes of padding (`CacheLinePadding` in `actor/unbounded_mailbox.go`), so that getters and putters do not false-share a cache line. They are `uint64` values that only grow, and a position maps to the cell `pos & 511`. Each cell carries a sequence number that says which lap it is ready for (`poolCell` in `actor/context_pool.go`):
+`contextPool` is a `spareRing` (`actor/spare_ring.go`), Vyukov's bounded multi-producer, multi-consumer array queue of 512 objects. The nodes of `linkedQueue` ([Chapter 6, §6.2](chap-06.md#the-linked-queue)) use the same type. It is a cache and nobody waits on it: `push` and `pop` make at most four attempts (`poolSpinLimit`), an empty or contended ring makes the caller allocate, and a full or contended one leaves the object to the garbage collector. Its two cursors, `enqueuePos` and `dequeuePos`, only grow, and a position maps to the cell `pos & 511`. Each cell carries a sequence number that says which lap it is ready for (`spareCell`):
 
-1. At construction, cell `i` holds sequence `i` (`newContextPool` in `actor/context_pool.go`).
-2. A `push` at position `pos` may claim the cell when its sequence equals `pos`. It claims it by advancing `enqueuePos` with a compare-and-swap, stores the context, and then publishes sequence `pos + 1` (`contextShard.push` in `actor/context_pool.go`).
-3. A `pop` at position `pos` may claim the cell when its sequence equals `pos + 1`. It advances `dequeuePos` the same way, takes the context, clears the cell, and releases it with sequence `pos + 512`, the position the next lap's `push` will arrive with (`contextShard.pop` in `actor/context_pool.go`).
+1. At construction, cell `i` holds sequence `i` (`spareRing.init`).
+2. A `push` at position `pos` may claim the cell when its sequence equals `pos`. It claims it by advancing `enqueuePos` with a compare-and-swap, stores the object, and then publishes sequence `pos + 1` (`spareRing.push`).
+3. A `pop` at position `pos` may claim the cell when its sequence equals `pos + 1`. It advances `dequeuePos` the same way, takes the object, clears the cell, and releases it with sequence `pos + 512`, the position the next lap's `push` will arrive with (`spareRing.pop`).
 
-A sequence behind the cursor means the shard is empty (for `pop`) or full (for `push`), and the operation gives up. A sequence ahead of it means another goroutine took the cell; the operation reloads the cursor and tries again. Because the sequence grows with every lap, an operation that stalls and resumes after the ring has wrapped finds a sequence that no longer matches its position. Its compare-and-swap then fails instead of claiming a cell that belongs to a later lap, so the ring needs no tagged pointers to avoid ABA. The context pointer itself is a plain field. It is ordered by the sequence number: written before the store that publishes it, and read after the load that observes it.
+A sequence behind the cursor means the ring is empty (for `pop`) or full (for `push`), and the operation gives up. A sequence ahead of it means another goroutine took the cell; the operation reloads the cursor and tries again. Because the sequence grows with every lap, an operation that stalls and resumes after the ring has wrapped finds a sequence that no longer matches its position. Its compare-and-swap then fails instead of claiming a cell that belongs to a later lap, so the ring needs no tagged pointers to avoid ABA. The object's pointer itself is a plain field. It is ordered by the sequence number: written before the store that publishes it, and read after the load that observes it.
 
-Only a local send takes from the pool, and not every one: `PID.tell` hands a message for a remote PID to remoting ([Chapter 15](chap-15.md)) before it reaches `getContext`, and stores a `Tell` to an actor on the default mailbox or a `BoundedMailbox` as values in a mailbox slot (`PID.tell`, `PID.putValue` and `PID.putBounded` in `actor/pid.go`; [Chapter 5, §5.1](chap-05.md#51-three-ways-to-send)). Once `PID.deliver` has handed a context to the mailbox, the sender must not touch it again, because it can be recycled and rebuilt for an unrelated message at any moment. `PID.Ask` keeps only the reply channel it captured beforehand, and a reply that arrives after the asker gave up lands in that channel and is dropped with it (`PID.Ask` in `actor/pid.go`). That reply channel comes from a per-processor pool of its own (`getResponseChannel` in `actor/pools.go`; [Chapter 5](chap-05.md)), and goes back to it only when the reply is in hand and the timeout was stopped before it fired.
+### Sending a message again
 
-`put` expects a context that is reset and no longer linked into a mailbox (`contextPoolShards.put` in `actor/context_pool.go`). `recycleContext` resets the context and clears its `next` link before it puts it back (`recycleContext` in `actor/context_pool.go`); the default mailbox recycles the contexts that came in through `Enqueue` the same way ([Chapter 6, §6.2](chap-06.md#62-the-default-mailbox)).
-
-Not every context comes from the pool. The default mailbox's turn context is part of the actor's `embeddedMailboxState` and is never pooled (`newEmbeddedMailboxState` in `actor/embedded_mailbox.go`). Grains have their own context type and pool ([Chapter 14, §14.5](chap-14.md#145-the-context-pool)).
-
-A field of `ReceiveContext` is accounted for in three places: `reset` clears it before reuse, `cloneContext` copies the message-scoped ones for a clone, and `reuse` clears it on the turn context when handling can set it (`ReceiveContext.reset` and `ReceiveContext.reuse` in `actor/receive_context.go`; `cloneContext` in `actor/context_pool.go`).
-
-The `benchmark/` suite has one benchmark per shape of load on the pool. `BenchmarkTell` (`benchmark/bench_tell_test.go`) sends from outside the system to one sink, and `BenchmarkPingPong` (`benchmark/bench_ping_pong_test.go`) between two actors. `BenchmarkPingPongParallel` and `BenchmarkPingPongPipelined` (`benchmark/bench_ping_pong_parallel_test.go`, `benchmark/bench_ping_pong_pipelined_test.go`) run `GOMAXPROCS` independent pairs at once. `BenchmarkTellParallel` (`benchmark/bench_tell_parallel_test.go`) races many producers on one receiver, and `BenchmarkAskParallel` (`benchmark/bench_ask_parallel_test.go`) many askers on one responder. The v4.5.0 release notes report the effect of the sharding on an 8-core Apple M1 (`changelogs/v4.5.0.md`): single-pair `Tell` went from 7.8M to about 12M messages per second, and pairwise `Tell` from 9.3M to 25M.
-
-A context can sit in only one queue at a time. When a message must enter a second queue while the first still holds it, as when it is stashed during its own turn, the runtime enqueues a **clone** with the same message, sender, reply route, error and deadline (`cloneContext` in `actor/context_pool.go`). The clone is taken from the source's home shard. It carries neither the remote flag nor the credit share: the clone is enqueued by the actor's own turn, and the original releases the share once. It also clears the reply guard, so a recycled object cannot carry over the "already answered" mark of a previous `Ask`. `reset` leaves that guard set on purpose, to save an atomic store on the `Tell` path, and relies on `build` or `cloneContext` to clear it (`ReceiveContext.reset` in `actor/receive_context.go`).
+A message that is stashed or forwarded during its own turn goes into another queue while the handler still uses the context. The runtime builds a new envelope from the context, with the same message, sender, reply route and deadline (`envelopeOf` in `actor/envelope.go`). The envelope carries neither the remote mark nor the credit share: an actor's own turn enqueues it, and the share was released when the message left the mailbox. The reply guard moves with the channel: the handler can no longer reply, and the message sent again can only if nobody has yet. At most one reply is therefore ever written to the channel, which serves another `Ask` once that reply is in hand.
 
 ## 8.2 What a handler can do
 
@@ -137,9 +129,9 @@ A stop empties the stack in `PID.reset`, and a restart puts `Receive` back with 
 
 ## 8.4 The stash
 
-`Stash` sets the current message aside to handle later. It needs a stash buffer, created by `WithStashing` (`withStash` in `actor/pid_option.go`) or, lazily, by the first request in stash mode ([§8.5](#85-reentrancy-requests-that-do-not-block)). Without one, `Stash` records `ErrStashBufferNotSet` (`ReceiveContext.Stash` in `actor/receive_context.go`). The buffer is an `UnboundedMailbox` ([Chapter 6](chap-06.md)), so it is FIFO and has no limit (`stashState` in `actor/stash.go`). `PID.StashSize` in `actor/pid.go` reports how many messages it holds.
+`Stash` sets the current message aside to handle later. It needs a stash buffer, created by `WithStashing` (`withStash` in `actor/pid_option.go`) or, lazily, by the first request in stash mode ([§8.5](#85-reentrancy-requests-that-do-not-block)). Without one, `Stash` records `ErrStashBufferNotSet` (`ReceiveContext.Stash` in `actor/receive_context.go`). The buffer is a `linkedQueue` ([Chapter 6, §6.2](chap-06.md#the-linked-queue)), so it is FIFO and has no limit (`stashState` in `actor/stash.go`). `PID.StashSize` in `actor/pid.go` reports how many messages it holds.
 
-- **Stash** enqueues a clone of the current context, because the original still belongs to the mailbox, as its sentinel or as the turn context (`PID.stash` in `actor/stash.go`). The clone keeps the reply route and the deadline, so a stashed `Ask` can still be answered later, and is skipped if its asker has given up by the time it comes back (`PID.dispatchOne` in `actor/pid.go`; [Chapter 5, §5.2](chap-05.md#52-what-a-message-carries)).
+- **Stash** enqueues an envelope built from the current context, because the context is the worker's and the next message overwrites it (`PID.stash` in `actor/stash.go`; [§8.1](#sending-a-message-again)). The envelope keeps the reply route and the deadline, so a stashed `Ask` is answered when it is handled again, no longer by the handler that stashed it, and is skipped if its asker has given up by the time it comes back (`PID.dispatchOne` in `actor/pid.go`; [Chapter 5, §5.2](chap-05.md#52-what-a-message-carries)).
 - **Unstash** takes the oldest stashed message and sends it to the actor again through `doReceive`, which enqueues it and schedules the actor ([Chapter 7, §7.5](chap-07.md#75-the-ready-queue); `PID.unstash` in `actor/stash.go`). With nothing stashed it returns a plain error, "stash buffer may be closed", which `ReceiveContext.Unstash` records with `Err`. **UnstashAll** does the same for every stashed message, oldest first (`PID.unstashAll` in `actor/stash.go`).
 
 Going through `doReceive` means **appending** to the mailbox. An unstashed message is handled after every message already in the mailbox, and before those that arrive after the unstash; the comments on `Unstash`, `UnstashAll` and `unstashAll` say so (`actor/receive_context.go`, `actor/stash.go`). A handler that stashes while it waits for some event, then unstashes, sees its stashed messages after everything that queued up meanwhile.
@@ -392,8 +384,10 @@ The cancellation pass runs once, so a user message queued ahead of the pill coul
 
 | Statement | Enforced by |
 |---|---|
-| The pool returns a context to its home shard only, keeps the stamp across `reset`, tolerates more `put`s than a shard holds, survives wrap-around, and (under the race detector) hands no context to two goroutines at once | `TestContextPool_PutReturnsToHomeShardOnly`, `TestReceiveContext_ResetPreservesPoolShard`, `TestContextPool_OverflowDropsForGC`, `TestContextPool_Wraparound` and `TestContextPool_ConcurrentGetPut` in `actor/context_pool_test.go` |
-| A clone does not inherit the reply guard of a recycled `Ask` | `TestCloneContext_ClearsResponseClosed` in `actor/context_pool_test.go` |
+| A worker's context carries nothing of the previous message into the next, and a parked worker holds no message | `TestReceiveContextOpen` in `actor/receive_context_test.go`; `TestDispatcherParkingWorkerForgetsItsLastMessage` in `actor/dispatcher_test.go` |
+| A recycled context holds nothing of its message | `TestRecycleContext` in `actor/context_pool_test.go` |
+| A ring of spares drops what it has no room for, survives wrap-around, and (under the race detector) hands no object to two goroutines at once | `TestSpareRing` and `TestSpareRingConcurrentUse` in `actor/spare_ring_test.go` |
+| A forward or a stash moves the reply guard with the reply channel | `TestReceiveContextForwardMovesTheReplyGuard` in `actor/receive_context_test.go`; `TestStashMovesTheReplyGuard` in `actor/stash_test.go` |
 | Behaviour switching with `Become`, `BecomeStacked`, `UnBecomeStacked`, `UnBecome` | `TestReceiveContext` in `actor/receive_context_test.go`; `TestBehaviorStack` in `actor/behavior_stack_test.go`; `TestBehaviorStackKeepsDefault` in `actor/pid_test.go` |
 | `Stash`, `Unstash` and `UnstashAll` hand stashed messages back; without a buffer, `PID.stash`, `PID.unstash` and `PID.unstashAll` fail with `ErrStashBufferNotSet`; `PID.unstash` with nothing stashed fails with the plain error "stash buffer may be closed" | `TestStash` in `actor/stash_test.go` |
 | A stashed `Ask` is still answered | `TestStash` in `actor/stash_test.go` |
@@ -429,8 +423,9 @@ The cancellation pass runs once, so a user message queued ahead of the pill coul
 
 ## Implementation details (may change)
 
-- The pool's shard count, its 512 slots per shard and its limit of four attempts.
-- The separate, sharded pool of Ask reply channels.
+- The one context per worker, and what an envelope carries behind its message.
+- The 512 slots of a ring of spares and its limit of four attempts.
+- The separate pool of Ask reply channels.
 - The lock-free behaviour stack.
 - One goroutine per request timeout.
 - Errors carried as strings in the reply envelope.
@@ -444,7 +439,7 @@ The cancellation pass runs once, so a user message queued ahead of the pill coul
 
 | Behaviour | Source |
 |---|---|
-| A context is reused after the next dequeue: never keep it beyond `Receive` | `ReceiveContext.reset` in `actor/receive_context.go` |
+| A context is reused for the worker's next message: never keep it beyond `Receive` | `ReceiveContext.open` in `actor/receive_context.go` |
 | For an `Ask`, `Context` ends when the asker stops waiting, not only when `Receive` returns | `ReceiveContext.Context` in `actor/receive_context.go` |
 | A behaviour switch applies from the next message | `PID.handleReceived` in `actor/pid.go` |
 | Unstashed messages go to the back of the mailbox ([Chapter 6](chap-06.md)) | `PID.unstash` and `PID.unstashAll` in `actor/stash.go` |

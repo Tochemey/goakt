@@ -135,14 +135,13 @@ If the tree already holds this ID with a *different* PID, a concurrent spawn won
 
 `newPID` (`actor/pid.go`):
 
-1. Validates the address and allocates the struct, with a context-pool shard chosen round-robin (`nextContextShard` in `actor/context_pool.go`) so that concurrently busy actors take contexts from different pool shards ([Chapter 8, §8.1](chap-08.md#81-one-object-per-message)).
-2. Sets the `relocationState` bit, then applies the settings and the options in that order (`pidSettings.apply` in `actor/pid_option.go`). The settings clear the bit when relocation is disabled, and set the dispatcher only when one was resolved; otherwise `PID.setActorSystem` has already cached the system's default.
-3. **Embeds the default mailbox in the PID.** Without a custom mailbox, `newPID` allocates the mailbox's small `embeddedMailboxState`, which holds the actor's turn context, and `pid.mailbox` becomes the PID itself viewed as `*embeddedMailbox`. The PID's own `mailboxHead`/`mailboxTail` pointers stay nil until the first message brings the first segment. [Chapter 6, §6.2](chap-06.md#62-the-default-mailbox) covers this.
-4. Resolves whether metrics are enabled, once, from the provider the settings wired in.
-5. Falls back to package-level defaults for a missing supervisor or passivation strategy (`defaultSupervisor` and `defaultPassivationStrategy` in `actor/pid.go`). A top-level actor never reaches these fallbacks, because `configPIDAt` already supplied the system defaults. A child spawned without a passivation strategy reaches the passivation fallback. It never reaches the supervisor fallback, because `PID.buildChildSettings` in `actor/pid.go` already gave it the system's default supervisor ([§4.6](#46-children)).
-6. Pushes `actor.Receive` as the first entry of the behaviour stack ([Chapter 8, §8.3](chap-08.md#83-behaviours)).
-7. Runs `init`, which runs `PreStart` ([§4.4](#44-prestart-retries-and-the-timeout-that-is-not-one)), arms `PostStart`, sets `runningState` and, when someone subscribes, publishes `ActorStarted` to the event stream ([Chapter 11, §11.3](chap-11.md#113-the-event-stream)).
-8. Registers with the passivation manager when the strategy auto-passivates (`PID.startPassivation`, [Chapter 10, §10.2](chap-10.md#102-the-manager-and-its-entries)), and builds the metric attributes (`PID.buildObserveOptions`).
+1. Validates the address and allocates the struct. Without a custom mailbox, one allocation holds the PID and its default mailbox, an `UnboundedMailbox` (`newPIDWithDefaultMailbox`), and `pid.mailbox` points to it. The mailbox has no segment until the first message ([Chapter 6, §6.2](chap-06.md#62-the-default-mailbox)).
+2. Sets the `relocationState` bit, then applies the settings and the options in that order (`pidSettings.apply` in `actor/pid_option.go`). The settings install the custom mailbox, if any, clear the bit when relocation is disabled, and set the dispatcher only when one was resolved; otherwise `PID.setActorSystem` has already cached the system's default.
+3. Resolves whether metrics are enabled, once, from the provider the settings wired in.
+4. Falls back to package-level defaults for a missing supervisor or passivation strategy (`defaultSupervisor` and `defaultPassivationStrategy` in `actor/pid.go`). A top-level actor never reaches these fallbacks, because `configPIDAt` already supplied the system defaults. A child spawned without a passivation strategy reaches the passivation fallback. It never reaches the supervisor fallback, because `PID.buildChildSettings` in `actor/pid.go` already gave it the system's default supervisor ([§4.6](#46-children)).
+5. Pushes `actor.Receive` as the first entry of the behaviour stack ([Chapter 8, §8.3](chap-08.md#83-behaviours)).
+6. Runs `init`, which runs `PreStart` ([§4.4](#44-prestart-retries-and-the-timeout-that-is-not-one)), arms `PostStart`, sets `runningState` and, when someone subscribes, publishes `ActorStarted` to the event stream ([Chapter 11, §11.3](chap-11.md#113-the-event-stream)).
+7. Registers with the passivation manager when the strategy auto-passivates (`PID.startPassivation`, [Chapter 10, §10.2](chap-10.md#102-the-manager-and-its-entries)), and builds the metric attributes (`PID.buildObserveOptions`).
 
 The first turn is not scheduled in `newPID`. `attachAndPublish` schedules it once the actor is in the tree and, in a cluster, in the registry, and `attachSystemActor` does the same for system actors. A child spawned from its parent's turn is queued on that turn's worker when the worker belongs to the child's dispatcher, as a message the turn sends is; any other spawn goes through the dispatcher's ready queue ([Chapter 7, §7.5](chap-07.md#75-the-ready-queue); `PID.firePostStart`, `PID.firePostStartFrom` and `PID.scheduleFrom` in `actor/pid.go`).
 
@@ -158,15 +157,15 @@ The `PID` struct is ordered by *which goroutine touches each field on the messag
 
 | Group | Fields | Why they sit together |
 |---|---|---|
-| Producer | `state`, `schedState`, `ctxShard`, `metricsEnabled`, `mailboxTail`, `embedded`, `dispatcher`, `actorSystem`, `mailboxEnqueued` | every send reads them; only lifecycle changes or the producers' own tail and counter write them |
-| Cold configuration | `actor`, `address`, `path`, `mailbox`, `remoting`, `supervisor`, `passivationStrategy`, `passivationManager`, `dependencies`, `companion`, `behaviorStack` | written at construction or on lifecycle paths; their size keeps the other two groups more than a cache line apart |
-| Consumer | `processedCount`, `mailboxDequeued`, `turnWorker`, `mailboxHead`, `latestReceiveTimeNano`, `postStart`, `systemQueue` and neighbours | written by the processing turn for every message or every turn |
+| Producer | `state`, `schedState`, `metricsEnabled`, `mailbox`, `dispatcher`, `actorSystem`, `mailboxEnqueued` | every send reads them; only lifecycle changes, the scheduling of an idle actor and the producers' own counter write them |
+| Cold configuration | `actor`, `address`, `path`, `remoting`, `supervisor`, `passivationStrategy`, `passivationManager`, `dependencies`, `companion`, `behaviorStack` | written at construction or on lifecycle paths; their size keeps the other two groups more than a cache line apart |
+| Consumer | `processedCount`, `mailboxDequeued`, `turnWorker`, `latestReceiveTimeNano`, `postStart`, `systemQueue` and neighbours | written by the processing turn for every message or every turn |
 | Lifecycle and failure | the lockers, `initMaxRetries`, `initTimeout`, restart and failure counters, `remoteHolds` | touched on lifecycle, failure and configuration paths only |
 
 The field comments give the reasons:
 
 - `mailboxDequeued` and `turnWorker`, written by the consumer, sit next to `processedCount`, which the consumer writes on every message.
-- `mailboxTail` and `mailboxEnqueued`, written by producers, are kept away from everything the turn touches. A send reads the tail on every message but writes it only when it links a new segment ([Chapter 6, §6.2](chap-06.md#62-the-default-mailbox)).
+- `mailboxEnqueued`, written by producers, is kept away from everything the turn touches. The default mailbox keeps its own two sides on separate cache lines in the same way ([Chapter 6, §6.2](chap-06.md#62-the-default-mailbox)).
 - Counting the mailbox size with two counters, one per side, instead of one shared counter avoids a cache line bouncing between producer and consumer on every message.
 - `latestReceiveTimeNano` is stored once per turn, not once per message: `PID.markActivity` skips a store of the instant already recorded, since a turn passes the same instant for all its messages ([Chapter 10, §10.3](chap-10.md#103-activity)).
 - Rarely used settings live in an optional `companion` pointer (`pidCompanion` in `actor/pid_companion.go`) that stays `nil` for an ordinary actor: reliable delivery, durable queues, role, singleton spec and the metrics identity (provider, observe options, kind).

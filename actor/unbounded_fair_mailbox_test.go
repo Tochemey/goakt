@@ -23,6 +23,7 @@
 package actor
 
 import (
+	"context"
 	"fmt"
 	"runtime"
 	"sync"
@@ -42,14 +43,14 @@ func TestUnboundedFairMailboxNoStarvation(t *testing.T) {
 	quiet := address.New("quiet", "test-system", "localhost", 0)
 
 	for i := range 50 {
-		require.NoError(t, mailbox.Enqueue(makeReceiveContextFromAddress(verbose, fmt.Sprintf("v-%d", i))))
+		require.NoError(t, enqueueContext(mailbox, makeReceiveContextFromAddress(verbose, fmt.Sprintf("v-%d", i))))
 	}
 
-	require.NoError(t, mailbox.Enqueue(makeReceiveContextFromAddress(quiet, "q-0")))
+	require.NoError(t, enqueueContext(mailbox, makeReceiveContextFromAddress(quiet, "q-0")))
 
 	seenQuiet := false
 	for range 51 {
-		msg := mailbox.Dequeue()
+		msg := dequeueContext(mailbox)
 		require.NotNil(t, msg)
 		sender := pathToAddress(msg.Sender().Path())
 		if sender.Equals(quiet) {
@@ -65,10 +66,10 @@ func TestUnboundedFairMailboxEnqueueActivatesSender(t *testing.T) {
 	mailbox := NewUnboundedFairMailbox()
 	msg := makeReceiveContext("sender-1")
 
-	require.NoError(t, mailbox.Enqueue(msg))
+	require.NoError(t, enqueueContext(mailbox, msg))
 	require.EqualValues(t, 1, mailbox.Len())
 
-	key := deriveSenderKey(msg)
+	key := deriveSenderKey(envelopeOf(msg.ctx, msg))
 	value, ok := mailbox.senders.Load(key)
 	require.True(t, ok)
 	sq := value.(*senderBox)
@@ -76,16 +77,16 @@ func TestUnboundedFairMailboxEnqueueActivatesSender(t *testing.T) {
 	require.True(t, sq.active.Load())
 	require.EqualValues(t, 1, atomic.LoadInt64(&sq.pending))
 
-	received := mailbox.Dequeue()
+	received := dequeueContext(mailbox)
 	require.Equal(t, msg, received)
 	require.Zero(t, atomic.LoadInt64(&sq.pending))
 	require.False(t, sq.active.Load())
-	require.Nil(t, mailbox.Dequeue())
+	require.Nil(t, dequeueContext(mailbox))
 }
 
 func TestUnboundedFairMailboxFinalizeSenderRequeuesWithPending(t *testing.T) {
 	mailbox := NewUnboundedFairMailbox()
-	sq := &senderBox{mailbox: NewUnboundedMailbox()}
+	sq := &senderBox{mailbox: newLinkedQueue()}
 	sq.active.Store(true)
 	atomic.StoreInt64(&sq.pending, 2)
 
@@ -101,7 +102,7 @@ func TestUnboundedFairMailboxFinalizeSenderRequeuesWithPending(t *testing.T) {
 
 func TestUnboundedFairMailboxFinalizeSenderRescuesLateArrival(t *testing.T) {
 	mailbox := NewUnboundedFairMailbox()
-	sq := &senderBox{mailbox: NewUnboundedMailbox()}
+	sq := &senderBox{mailbox: newLinkedQueue()}
 	sq.active.Store(true)
 	atomic.StoreInt64(&sq.pending, 1)
 
@@ -109,14 +110,16 @@ func TestUnboundedFairMailboxFinalizeSenderRescuesLateArrival(t *testing.T) {
 	require.EqualValues(t, 0, remaining)
 
 	late := makeReceiveContext("sender-late")
-	require.NoError(t, sq.mailbox.Enqueue(late))
+	sq.mailbox.Enqueue(envelopeOf(late.ctx, late))
 	atomic.AddInt64(&sq.pending, 1)
 
 	mailbox.finalizeSender(sq, remaining)
 	require.True(t, sq.active.Load())
 	require.EqualValues(t, 1, atomic.LoadInt64(&sq.pending))
 	require.Equal(t, sq, mailbox.active.dequeue())
-	require.Equal(t, late, sq.mailbox.Dequeue())
+	taken, ok := sq.mailbox.Dequeue()
+	require.True(t, ok)
+	require.Equal(t, envelopeOf(late.ctx, late), taken)
 	require.EqualValues(t, 0, atomic.AddInt64(&sq.pending, -1))
 }
 
@@ -136,14 +139,14 @@ func TestUnboundedFairMailboxProcessesMultipleSenders(t *testing.T) {
 	}
 
 	for _, ctx := range enqueueSeq {
-		require.NoError(t, mailbox.Enqueue(ctx))
+		require.NoError(t, enqueueContext(mailbox, ctx))
 	}
 
 	assert.False(t, mailbox.IsEmpty())
 
 	var received []string
 	for range enqueueSeq {
-		msg := mailbox.Dequeue()
+		msg := dequeueContext(mailbox)
 		require.NotNil(t, msg)
 		payload := string(msg.Message().(*anypb.Any).Value)
 		received = append(received, payload)
@@ -175,12 +178,12 @@ func TestUnboundedFairMailboxPreservesPerSenderOrdering(t *testing.T) {
 	}
 
 	for _, ctx := range enqueueSeq {
-		require.NoError(t, mailbox.Enqueue(ctx))
+		require.NoError(t, enqueueContext(mailbox, ctx))
 	}
 
 	got := map[string][]string{}
 	for range enqueueSeq {
-		msg := mailbox.Dequeue()
+		msg := dequeueContext(mailbox)
 		require.NotNil(t, msg)
 		sender := msg.Sender().Path().String()
 		payload := string(msg.Message().(*anypb.Any).Value)
@@ -212,7 +215,7 @@ func TestUnboundedFairMailboxConcurrentSenderCreation(t *testing.T) {
 			go func(rc *ReceiveContext) {
 				ready <- struct{}{}
 				<-start
-				errs <- mailbox.Enqueue(rc)
+				errs <- enqueueContext(mailbox, rc)
 			}(ctx)
 		}
 
@@ -226,22 +229,22 @@ func TestUnboundedFairMailboxConcurrentSenderCreation(t *testing.T) {
 		}
 	}
 
-	key := deriveSenderKey(makeReceiveContext(baseLabel))
+	key := deriveSenderKey(envelopeOf(context.Background(), makeReceiveContext(baseLabel)))
 	value, ok := mailbox.senders.Load(key)
 	require.True(t, ok)
 	sq := value.(*senderBox)
 	require.EqualValues(t, workers*rounds, atomic.LoadInt64(&sq.pending))
 
 	for range workers * rounds {
-		require.NotNil(t, mailbox.Dequeue())
+		require.NotNil(t, dequeueContext(mailbox))
 	}
-	require.Nil(t, mailbox.Dequeue())
+	require.Nil(t, dequeueContext(mailbox))
 }
 
 // nolint
 func TestUnboundedFairMailboxEnqueueHandlesLoadOrStoreRace(t *testing.T) {
 	mailbox := NewUnboundedFairMailbox()
-	existing := &senderBox{mailbox: NewUnboundedMailbox()}
+	existing := &senderBox{mailbox: newLinkedQueue()}
 
 	withSenderLoadOrStoreStub(t, func(m *sync.Map, key string, value any) (any, bool) {
 		m.Store(key, existing)
@@ -249,45 +252,59 @@ func TestUnboundedFairMailboxEnqueueHandlesLoadOrStoreRace(t *testing.T) {
 	})
 
 	msg := makeReceiveContext("load-or-store")
-	require.NoError(t, mailbox.Enqueue(msg))
+	require.NoError(t, enqueueContext(mailbox, msg))
 
-	key := deriveSenderKey(msg)
+	key := deriveSenderKey(envelopeOf(msg.ctx, msg))
 	value, ok := mailbox.senders.Load(key)
 	require.True(t, ok)
 	sq := value.(*senderBox)
 	require.Equal(t, existing, sq)
 	require.EqualValues(t, 1, atomic.LoadInt64(&sq.pending))
-	require.NotNil(t, mailbox.Dequeue())
-	require.Nil(t, mailbox.Dequeue())
+	require.NotNil(t, dequeueContext(mailbox))
+	require.Nil(t, dequeueContext(mailbox))
 }
 
-// nolint
-func TestUnboundedFairMailboxDequeueHandlesDrainedSender(t *testing.T) {
+// TestUnboundedFairMailboxKeepsASenderWithAMessageBeingLinked verifies that a
+// sender stays active when its next message cannot be taken yet, because a
+// producer has not finished linking it, and that the message comes out once it
+// has. The actor would otherwise never see it.
+func TestUnboundedFairMailboxKeepsASenderWithAMessageBeingLinked(t *testing.T) {
 	mailbox := NewUnboundedFairMailbox()
+	first, second := makeReceiveContext("sender"), makeReceiveContext("sender")
+	require.NoError(t, enqueueContext(mailbox, first))
+	require.Equal(t, first, dequeueContext(mailbox))
 
-	sq := &senderBox{mailbox: MockNoopMailbox{}}
-	sq.active.Store(true)
-	atomic.StoreInt64(&sq.pending, 1)
-	mailbox.active.enqueue(sq)
+	require.NoError(t, enqueueContext(mailbox, second))
+	value, ok := mailbox.senders.Load(deriveSenderKey(envelopeOf(second.ctx, second)))
+	require.True(t, ok)
 
-	require.Nil(t, mailbox.Dequeue())
+	sq := value.(*senderBox)
+	link := atomic.SwapPointer(&sq.mailbox.stub.next, nil)
+	require.Equal(t, envelopeOf(second.ctx, second), (*envelopeNode)(link).envelope)
+
+	require.Nil(t, dequeueContext(mailbox))
+	require.True(t, sq.active.Load())
+	require.False(t, mailbox.IsEmpty())
+
+	atomic.StorePointer(&sq.mailbox.stub.next, link)
+	require.Equal(t, second, dequeueContext(mailbox))
+	require.Nil(t, dequeueContext(mailbox))
 	require.False(t, sq.active.Load())
-	require.EqualValues(t, 1, atomic.LoadInt64(&sq.pending))
 }
 
-// nolint
-func TestUnboundedFairMailboxFinalizeSenderResetsNegativePending(t *testing.T) {
+// TestUnboundedFairMailboxMessageTakenBeforeItIsCounted verifies that a message
+// the consumer takes before its producer has counted it leaves the count right
+// once the producer has.
+func TestUnboundedFairMailboxMessageTakenBeforeItIsCounted(t *testing.T) {
 	mailbox := NewUnboundedFairMailbox()
-	sq := &senderBox{mailbox: NewUnboundedMailbox()}
+	sq := &senderBox{mailbox: newLinkedQueue()}
 	sq.active.Store(true)
 
-	remaining := atomic.AddInt64(&sq.pending, -1)
-	require.EqualValues(t, -1, remaining)
-
-	mailbox.finalizeSender(sq, remaining)
+	mailbox.finalizeSender(sq, atomic.AddInt64(&sq.pending, -1))
 	require.False(t, sq.active.Load())
-	require.Zero(t, atomic.LoadInt64(&sq.pending))
 	require.Nil(t, mailbox.active.dequeue())
+
+	require.Zero(t, atomic.AddInt64(&sq.pending, 1))
 }
 
 func BenchmarkUnbundedFairMailbox(b *testing.B) {
@@ -299,7 +316,7 @@ func BenchmarkUnbundedFairMailbox(b *testing.B) {
 	// single consumer
 	go func(target int64) {
 		for atomic.LoadInt64(&processed) < target {
-			if r := mb.Dequeue(); r != nil {
+			if r := dequeueContext(mb); r != nil {
 				atomic.AddInt64(&processed, 1)
 			} else {
 				runtime.Gosched()
@@ -316,7 +333,7 @@ func BenchmarkUnbundedFairMailbox(b *testing.B) {
 		id := atomic.AddInt64(&gid, 1)
 		rc := makeReceiveContext(fmt.Sprintf("bench-%d", id))
 		for pb.Next() {
-			_ = mb.Enqueue(rc)
+			_ = enqueueContext(mb, rc)
 		}
 	})
 	<-done
@@ -338,7 +355,7 @@ func BenchmarkUnboundedFairMailbox_DistinctSendersPreallocated(b *testing.B) {
 	// single consumer
 	go func(target int64) {
 		for atomic.LoadInt64(&processed) < target {
-			if r := mb.Dequeue(); r != nil {
+			if r := dequeueContext(mb); r != nil {
 				atomic.AddInt64(&processed, 1)
 			} else {
 				runtime.Gosched()
@@ -361,7 +378,7 @@ func BenchmarkUnboundedFairMailbox_DistinctSendersPreallocated(b *testing.B) {
 		for pb.Next() {
 			// Round-robin pick among the prebuilt PIDs to exercise fairness
 			idx := int(atomic.AddInt64(&nextIdx, 1)-1) % senderCount
-			_ = mb.Enqueue(messages[idx])
+			_ = enqueueContext(mb, messages[idx])
 		}
 	})
 	<-done

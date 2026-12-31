@@ -837,18 +837,13 @@ func TestProcessStashErrorPath(t *testing.T) {
 	d.start()
 	t.Cleanup(d.signalStop)
 
-	pid := &PID{
-		mailbox:    NewUnboundedMailbox(),
-		dispatcher: d,
-	}
+	pid := newCustomMailboxTestPID(d, NewUnboundedMailbox())
 	pid.reentrancy.Store(newReentrancyState(reentrancy.AllowAll, 0))
 	pid.reentrancy.Load().blockingCount.Store(1)
 	// the turn hands user messages only to a running actor
 	pid.setState(runningState, true)
 
-	receiveCtx := getContext(0)
-	receiveCtx.build(context.Background(), pid, pid, new(testpb.TestSend), true)
-	pid.doReceive(receiveCtx)
+	pid.doReceive(newTellEnvelope(context.Background(), pid, new(testpb.TestSend)))
 
 	require.Eventually(t, func() bool {
 		return pid.schedState.Load() == dispatchIdle && pid.mailbox.IsEmpty()
@@ -1117,7 +1112,7 @@ func TestRegisterRequestStateTracksCounts(t *testing.T) {
 
 func TestRegisterRequestStatePreservesExistingStash(t *testing.T) {
 	pid := &PID{}
-	pid.stashState.Store(&stashState{box: NewUnboundedMailbox()})
+	pid.stashState.Store(&stashState{box: newLinkedQueue()})
 	pid.reentrancy.Store(newReentrancyState(reentrancy.AllowAll, 0))
 	existing := pid.stashState.Load()
 	state := newRequestState("stash", reentrancy.StashNonReentrant, pid)

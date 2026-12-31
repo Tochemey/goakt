@@ -34,31 +34,31 @@ import (
 func TestBoundedPriorityMailbox(t *testing.T) {
 	t.Run("With priority ordering", func(t *testing.T) {
 		mailbox := NewBoundedPriorityMailbox(8, highestPriority)
-		require.NoError(t, mailbox.Enqueue(&ReceiveContext{message: testpb.TestMessage_builder{Priority: 1}.Build()}))
-		require.NoError(t, mailbox.Enqueue(&ReceiveContext{message: testpb.TestMessage_builder{Priority: 5}.Build()}))
-		require.NoError(t, mailbox.Enqueue(&ReceiveContext{message: testpb.TestMessage_builder{Priority: 2}.Build()}))
+		require.NoError(t, enqueueContext(mailbox, &ReceiveContext{message: testpb.TestMessage_builder{Priority: 1}.Build()}))
+		require.NoError(t, enqueueContext(mailbox, &ReceiveContext{message: testpb.TestMessage_builder{Priority: 5}.Build()}))
+		require.NoError(t, enqueueContext(mailbox, &ReceiveContext{message: testpb.TestMessage_builder{Priority: 2}.Build()}))
 
-		require.EqualValues(t, 5, mailbox.Dequeue().Message().(*testpb.TestMessage).GetPriority())
-		require.EqualValues(t, 2, mailbox.Dequeue().Message().(*testpb.TestMessage).GetPriority())
-		require.EqualValues(t, 1, mailbox.Dequeue().Message().(*testpb.TestMessage).GetPriority())
+		require.EqualValues(t, 5, dequeueContext(mailbox).Message().(*testpb.TestMessage).GetPriority())
+		require.EqualValues(t, 2, dequeueContext(mailbox).Message().(*testpb.TestMessage).GetPriority())
+		require.EqualValues(t, 1, dequeueContext(mailbox).Message().(*testpb.TestMessage).GetPriority())
 		require.True(t, mailbox.IsEmpty())
 	})
 
 	t.Run("With overflow returning ErrMailboxFull", func(t *testing.T) {
 		mailbox := NewBoundedPriorityMailbox(2, highestPriority)
-		require.NoError(t, mailbox.Enqueue(&ReceiveContext{message: testpb.TestMessage_builder{Priority: 1}.Build()}))
-		require.NoError(t, mailbox.Enqueue(&ReceiveContext{message: testpb.TestMessage_builder{Priority: 2}.Build()}))
-		require.ErrorIs(t, mailbox.Enqueue(&ReceiveContext{message: testpb.TestMessage_builder{Priority: 3}.Build()}), gerrors.ErrMailboxFull)
+		require.NoError(t, enqueueContext(mailbox, &ReceiveContext{message: testpb.TestMessage_builder{Priority: 1}.Build()}))
+		require.NoError(t, enqueueContext(mailbox, &ReceiveContext{message: testpb.TestMessage_builder{Priority: 2}.Build()}))
+		require.ErrorIs(t, enqueueContext(mailbox, &ReceiveContext{message: testpb.TestMessage_builder{Priority: 3}.Build()}), gerrors.ErrMailboxFull)
 		require.EqualValues(t, 2, mailbox.Len())
 
 		// draining frees a slot for a new message
-		require.NotNil(t, mailbox.Dequeue())
-		require.NoError(t, mailbox.Enqueue(&ReceiveContext{message: testpb.TestMessage_builder{Priority: 3}.Build()}))
+		require.NotNil(t, dequeueContext(mailbox))
+		require.NoError(t, enqueueContext(mailbox, &ReceiveContext{message: testpb.TestMessage_builder{Priority: 3}.Build()}))
 	})
 
 	t.Run("With empty mailbox returning nil", func(t *testing.T) {
 		mailbox := NewBoundedPriorityMailbox(2, highestPriority)
-		require.Nil(t, mailbox.Dequeue())
+		require.Nil(t, dequeueContext(mailbox))
 		require.Zero(t, mailbox.Len())
 		mailbox.Dispose()
 	})

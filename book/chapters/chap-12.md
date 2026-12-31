@@ -90,7 +90,7 @@ The local `ActorSystem.Metric` and `PID.Metric` each send an `Ask` ([Chapter 5, 
 | reinstates | `doReinstate`, unless the actor is running and not suspended ([Chapter 9, §9.7](chap-09.md#97-reinstate)) | yes | `PID.doReinstate` and `newPID` in `actor/pid.go` |
 | unhandled | `ReceiveContext.Unhandled` | yes | `ReceiveContext.Unhandled` in `actor/receive_context.go`; `newPID` in `actor/pid.go` |
 | start time | `newPID` after `init`, and `restartSubtree` after each restart's `init` | yes | `newPID` and `restartSubtree` in `actor/pid.go` |
-| mailbox enqueued and dequeued | `putValue`, `putBounded`, `deliver`, `runTurn` and the stash replay, only when metrics are enabled | only on a terminal stop | `PID.putValue`, `PID.putBounded`, `PID.deliver`, `PID.runTurn` and `PID.reset` in `actor/pid.go`; `PID.replayStash` in `actor/stash.go` |
+| mailbox enqueued and dequeued | `deliverTell`, `doReceive`, `runTurn` and the stash replay, only when metrics are enabled | only on a terminal stop | `PID.deliverTell`, `PID.doReceive`, `PID.runTurn` and `PID.reset` in `actor/pid.go`; `PID.replayStash` in `actor/stash.go` |
 
 Reading the table against the restart paths gives the values a user sees:
 

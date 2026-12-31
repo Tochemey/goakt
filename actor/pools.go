@@ -42,7 +42,7 @@ var timers = timer.NewPool()
 // before it fired, so a late reply or timeout can never reach the next
 // borrower; a reply is written at most once per channel because forwarding
 // hands the reply guard over with the channel (see
-// ReceiveContext.inheritReplyRoute). That spares every steady-state Ask the
+// envelopeOf). That spares every steady-state Ask the
 // 128 bytes of a fresh channel.
 var askReplyChannels channelPool[any]
 

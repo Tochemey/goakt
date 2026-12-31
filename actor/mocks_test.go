@@ -28,6 +28,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"runtime"
 	"strings"
 	"sync"
 	syncatomic "sync/atomic"
@@ -138,13 +139,53 @@ var activationProbePtr syncatomic.Pointer[activationProbe]
 // counts the messages its Enqueue takes.
 type MockCountingMailbox struct {
 	*BoundedMailbox
-	enqueued int
+	enqueued atomic.Int32
 }
 
 // Enqueue counts msg and passes it on.
-func (x *MockCountingMailbox) Enqueue(msg *ReceiveContext) error {
-	x.enqueued++
+func (x *MockCountingMailbox) Enqueue(msg Envelope) error {
+	x.enqueued.Add(1)
 	return x.BoundedMailbox.Enqueue(msg)
+}
+
+// MockExclusiveActor counts the messages it handles and records whether two of
+// them were ever handled at once.
+type MockExclusiveActor struct {
+	MockNoopActor
+	// inside is the number of messages being handled.
+	inside atomic.Int32
+	// overlapped is set when a message is handled while another one is.
+	overlapped atomic.Bool
+	// handled is written without synchronization on purpose: the race detector
+	// reports two turns that overlap or do not see each other's writes.
+	handled int
+	// expected is how many messages close done.
+	expected int
+	done     chan struct{}
+}
+
+// Receive answers an Ask and counts every TestSend and TestReply.
+func (x *MockExclusiveActor) Receive(ctx *ReceiveContext) {
+	switch ctx.Message().(type) {
+	case *testpb.TestSend, *testpb.TestReply:
+	default:
+		return
+	}
+
+	if x.inside.Add(1) != 1 {
+		x.overlapped.Store(true)
+	}
+
+	runtime.Gosched()
+	if _, ok := ctx.Message().(*testpb.TestReply); ok {
+		ctx.Response(new(testpb.Reply))
+	}
+
+	x.handled++
+	x.inside.Add(-1)
+	if x.handled == x.expected {
+		close(x.done)
+	}
 }
 
 // MockNoopActor provides no-op PreStart and PostStop hooks for mocks that only define Receive.
@@ -3638,16 +3679,16 @@ func NewMockFailingMailbox() *MockFailingMailbox {
 	return &MockFailingMailbox{}
 }
 
-// Dequeue always returns nil.
-func (x *MockFailingMailbox) Dequeue() (msg *ReceiveContext) {
-	return nil
+// Dequeue always reports an empty mailbox.
+func (x *MockFailingMailbox) Dequeue() (msg Envelope, ok bool) {
+	return Envelope{}, false
 }
 
 // Dispose does nothing.
 func (x *MockFailingMailbox) Dispose() {}
 
 // Enqueue fails on every call.
-func (x *MockFailingMailbox) Enqueue(_ *ReceiveContext) error {
+func (x *MockFailingMailbox) Enqueue(_ Envelope) error {
 	return fmt.Errorf("mock error mailbox: failed to enqueue message")
 }
 
@@ -3660,32 +3701,6 @@ func (x *MockFailingMailbox) IsEmpty() bool {
 func (x *MockFailingMailbox) Len() int64 {
 	return 0
 }
-
-// MockNoopMailbox is a mailbox that accepts every message and holds none.
-type MockNoopMailbox struct{}
-
-// Enqueue accepts the message and drops it.
-func (MockNoopMailbox) Enqueue(*ReceiveContext) error {
-	return nil
-}
-
-// Dequeue always returns nil.
-func (MockNoopMailbox) Dequeue() *ReceiveContext {
-	return nil
-}
-
-// IsEmpty always reports true.
-func (MockNoopMailbox) IsEmpty() bool {
-	return true
-}
-
-// Len always returns zero.
-func (MockNoopMailbox) Len() int64 {
-	return 0
-}
-
-// Dispose does nothing.
-func (MockNoopMailbox) Dispose() {}
 
 // MockPassivationStrategy is a passivation strategy that carries a name and nothing else.
 type MockPassivationStrategy struct{}
@@ -5002,4 +5017,28 @@ func (p *registryProbe) snapshot() (partition uint64, partitionErr error, done b
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.partition, p.partitionErr, p.done, p.recordErr, p.peerErrs
+}
+
+// MockCountdownActor closes done once it has handled target TestSend messages.
+type MockCountdownActor struct {
+	target  int64
+	handled atomic.Int64
+	done    chan struct{}
+}
+
+var _ Actor = (*MockCountdownActor)(nil)
+
+// NewMockCountdownActor returns a MockCountdownActor that waits for target messages.
+func NewMockCountdownActor(target int) *MockCountdownActor {
+	return &MockCountdownActor{target: int64(target), done: make(chan struct{})}
+}
+
+func (x *MockCountdownActor) PreStart(*Context) error { return nil }
+
+func (x *MockCountdownActor) PostStop(*Context) error { return nil }
+
+func (x *MockCountdownActor) Receive(ctx *ReceiveContext) {
+	if _, ok := ctx.Message().(*testpb.TestSend); ok && x.handled.Add(1) == x.target {
+		close(x.done)
+	}
 }

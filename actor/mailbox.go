@@ -24,21 +24,26 @@ package actor
 
 // Mailbox defines the actor mailbox.
 // Any implementation should be a thread-safe FIFO
+//
+// It keeps the envelopes it is given and returns each one once. An envelope belongs
+// to the actor from the moment Dequeue returns it: the runtime recycles what it
+// refers to, so the mailbox must not keep it or read its message afterwards.
 type Mailbox interface {
 	// Enqueue pushes a message into the mailbox. This returns an error
-	// when the box is full
-	Enqueue(msg *ReceiveContext) error
-	// Dequeue fetches a message from the mailbox
-	Dequeue() (msg *ReceiveContext)
+	// when the box is full. Many senders may call it at the same time.
+	Enqueue(msg Envelope) error
+	// Dequeue fetches the next message from the mailbox. It must not block:
+	// ok is false when the mailbox is empty. Only one goroutine calls it at a
+	// time.
+	Dequeue() (msg Envelope, ok bool)
 	// IsEmpty returns true when the mailbox is empty
 	IsEmpty() bool
 	// Len returns the size of the mailbox.
 	//
 	// The cost and the accuracy of Len are implementation defined. On
-	// UnboundedMailbox it is an approximation walked in O(n) off the consumer
-	// goroutine, and on the default mailbox a walk of its segments; either walk
-	// is longest exactly when the mailbox is saturated, so it must never be
-	// polled. The metrics collector does not call it: actor.mailbox.size is
+	// UnboundedMailbox, the default, it is an approximation that walks the
+	// segments. The walk is longest exactly when the mailbox is saturated, so it
+	// must never be polled. The metrics collector does not call it: actor.mailbox.size is
 	// maintained by the actor itself.
 	Len() int64
 	// Dispose will dispose of this queue and free any blocked threads

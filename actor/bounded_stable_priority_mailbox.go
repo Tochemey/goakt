@@ -38,12 +38,11 @@ import (
 // non-blocking and returns gerrors.ErrMailboxFull, which the dispatcher routes
 // to the dead-letter stream. The single consumer drains the intake into the
 // heap before each dequeue, assigning each drained message a monotonic sequence
-// in arrival order; the heap is preallocated at capacity and never grows.
+// in arrival order; the heap grows with the backlog, up to capacity.
 type BoundedStablePriorityMailbox struct {
-	intake   priorityIntake
-	heap     *stableHeap
-	prev     *ReceiveContext
-	seq      uint64
+	// intake holds the messages the consumer has not moved to heap yet.
+	intake   UnboundedMailbox
+	heap     priorityHeap
 	capacity int64
 	length   int64
 }
@@ -56,55 +55,27 @@ var _ Mailbox = (*BoundedStablePriorityMailbox)(nil)
 // a positive integer.
 func NewBoundedStablePriorityMailbox(capacity int, priorityFunc PriorityFunc) *BoundedStablePriorityMailbox {
 	return &BoundedStablePriorityMailbox{
-		heap: &stableHeap{
-			items:        make([]stableItem, 0, capacity),
-			priorityFunc: priorityFunc,
-		},
+		heap:     priorityHeap{priorityFunc: priorityFunc, stable: true},
 		capacity: int64(capacity),
 	}
 }
 
 // Enqueue places the given message in the mailbox. It is lock-free, never
 // blocks, and returns gerrors.ErrMailboxFull when the mailbox is at capacity.
-func (q *BoundedStablePriorityMailbox) Enqueue(msg *ReceiveContext) error {
+func (q *BoundedStablePriorityMailbox) Enqueue(msg Envelope) error {
 	if atomic.AddInt64(&q.length, 1) > q.capacity {
 		atomic.AddInt64(&q.length, -1)
 		return gerrors.ErrMailboxFull
 	}
 
-	q.intake.push(msg)
-	return nil
+	return q.intake.Enqueue(msg)
 }
 
 // Dequeue returns the highest-priority message, breaking ties by arrival
-// order, or nil when the mailbox is empty. It must be called by a single
+// order; ok is false when the mailbox is empty. It must be called by a single
 // consumer.
-func (q *BoundedStablePriorityMailbox) Dequeue() (msg *ReceiveContext) {
-	if q.prev != nil {
-		recycleContext(q.prev)
-		q.prev = nil
-	}
-
-	if atomic.LoadInt64(&q.length) == 0 {
-		return nil
-	}
-
-	for n := q.intake.drain(); n != nil; {
-		next := chainNext(n)
-		chainUnlink(n)
-		q.heap.push(stableItem{ctx: n, seq: q.seq})
-		q.seq++
-		n = next
-	}
-
-	if len(q.heap.items) == 0 {
-		return nil
-	}
-
-	item := q.heap.pop()
-	atomic.AddInt64(&q.length, -1)
-	q.prev = item.ctx
-	return item.ctx
+func (q *BoundedStablePriorityMailbox) Dequeue() (msg Envelope, ok bool) {
+	return q.heap.take(&q.intake, &q.length)
 }
 
 // IsEmpty returns true when the mailbox is empty

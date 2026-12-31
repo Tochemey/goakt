@@ -97,6 +97,10 @@ func newDispatcher(workerCount, throughput int) *dispatcher {
 		d.workers[i] = &worker{id: i, dispatcher: d}
 	}
 
+	// A parked worker may sleep for long: it must not keep the last actor it ran, and
+	// that actor's last message, from being collected.
+	d.readyQueue.beforePark = func(workerID int) { d.workers[workerID].turnContext.reset() }
+
 	d.watchdog = time.AfterFunc(watchdogInterval, d.runWatchdog)
 	d.watchdog.Stop()
 	return d

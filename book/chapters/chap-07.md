@@ -132,7 +132,7 @@ Only `Processing` lets anyone run the actor's handler, and only one party can ho
 
 ### Not losing a wake-up
 
-A producer enqueues and then calls `TrySchedule` (`PID.deliver`, `PID.putValue` and `PID.putBounded` in `actor/pid.go`). If the actor is `Processing` at that moment, the producer does nothing, and relies on the running turn to see its message. The turn honours that in `PID.finishOrReclaim` (`actor/pid.go`):
+A producer enqueues and then calls `TrySchedule` (`PID.deliverTell` and `PID.doReceive` in `actor/pid.go`). If the actor is `Processing` at that moment, the producer does nothing, and relies on the running turn to see its message. The turn honours that in `PID.finishOrReclaim` (`actor/pid.go`):
 
 1. Reset the state to `Idle` first.
 2. Then check the mailbox, the system queue and the `PostStart` slot.
@@ -146,11 +146,13 @@ One turn is one visit of an actor by a worker: claim the actor, drain up to the 
 
 `PID.runTurn` (`actor/pid.go`) starts by claiming the actor with `TakeForProcessing`. A worker that loses this race returns at once: the actor is already owned. It then publishes its worker in `turnWorker`, and for each budget reads the clock, records the turn's start for the run-next age rule ([§7.5](#run-next-slot-rules)), and loops for the dispatcher's budget of iterations. Each iteration does the first of these that applies:
 
-1. **Run a pending `PostStart`** (`PID.runPendingPostStart`). It has its own slot on the PID, filled by `PID.armPostStart` before the actor is announced as running. The turn checks the slot at every message boundary, because a restart can arm it while a turn is already running.
+1. **Run a pending `PostStart`** (`PID.runPendingPostStart`). It has its own slot on the PID, filled by `PID.armPostStart` before the actor is announced as running. The turn looks for it at every message boundary, because a restart can arm it while a turn is already running.
 2. **Take one control message** from the system queue and dispatch it ([§7.4](#74-the-system-queue)).
 3. **Check that the actor may handle user messages** (`PID.handlesUserMessages`). It may not while it is suspended, stopping or restarting, or while a failure awaits a supervision decision ([§7.6](#76-failures-leave-the-turn)). The turn then gives the actor up and leaves the user messages queued. `PID.releaseWithheldTurn` resets the state first and then looks again for work the actor may do, a control message or a resume that raced with it, the same reset-then-check as above.
 4. **Take one user message** from the mailbox. If there is none, call `finishOrReclaim`, which either ends the turn or reclaims the actor and goes round again. When the actor ends up idle, `finishOrReclaim` also tells the passivation manager ([Chapter 10, §10.2](chap-10.md#102-the-manager-and-its-entries)), if message-count passivation is on, so a passivation refused while the turn ran is retried.
 5. **Dispatch it** with `PID.dispatchOne`, which skips an `Ask` whose sender has given up, stashes it if reentrancy requires, and otherwise calls the handler on top of the behaviour stack (Chapters [5](chap-05.md) and [8](chap-08.md)).
+
+The first two steps cost the usual message one check. A bit in the PID's state word, `controlPendingState` (`actor/pid_state.go`), says that a `PostStart` or a control message may be waiting, and the turn looks at the slot and at the system queue only while it is set (`PID.handlePendingControl`). A sender sets the bit after its push, and the turn clears it before it looks, so a message the turn does not see leaves the bit set for the next iteration.
 
 The budget counts iterations, so a control message or a `PostStart` uses one as a user message does. `turnWorker` is cleared before every release of the actor: when the turn gives it up as withheld, when it finds nothing left, and when it yields. A send made from the turn reads it to schedule its recipient locally ([§7.5](#where-an-actor-goes)).
 
@@ -189,7 +191,7 @@ Two consequences follow from the loop:
 
 ## 7.4 The system queue
 
-`PID.deliver` routes control messages to the actor's system queue instead of the mailbox: `PoisonPill`, `Panicking`, `PausePassivation`, `ResumePassivation`, `PanicSignal`, `Terminated` and `SendDeadletter` (`isControlMessage` in `actor/pid.go`). `PostStart` is not among them, because it has its own slot ([§7.3](#73-one-turn)). The queue is two pointers embedded in the PID, so an idle actor pays nothing for it.
+`PID.doReceive` routes control messages to the actor's system queue instead of the mailbox: `PoisonPill`, `Panicking`, `PausePassivation`, `ResumePassivation`, `PanicSignal`, `Terminated` and `SendDeadletter` (`isControlMessage` in `actor/pid.go`). `PostStart` is not among them, because it has its own slot ([§7.3](#73-one-turn)). The queue is two pointers embedded in the PID, so an idle actor pays nothing for it.
 
 The split exists so that shutdown and supervision signals never queue behind a user backlog (the comment on `PID.systemQueue` in `actor/pid.go`): a `PoisonPill` stops the actor after the handler in progress, not after the user messages already queued. A custom mailbox given with `WithMailbox` ([Chapter 6, §6.9](chap-06.md#69-writing-your-own-mailbox)) only ever sees user messages and knows nothing of the system queue.
 
@@ -199,10 +201,12 @@ The reentrancy envelopes, `AsyncRequest` and `AsyncResponse`, are **not** contro
 
 - **push** links the message in front of the current top and swings the top with a compare-and-swap, retrying on contention.
 - **pop** works from a private batch. When the batch is exhausted, it swaps the whole stack out in one atomic swap and reverses it, so the batch comes out oldest first (`inSendOrder`). Everything in one batch was pushed before everything in the next, so the order across batches is preserved too.
-- **Release** follows the same rule as the mailbox: the previously popped message is recycled on the next `pop`, including a `pop` that returns nil, so an idle actor holds no context.
+- **Release** happens on the next `pop`: the previously popped message is recycled then, by a `pop` that returns nil too, so an idle actor holds no context.
 - **isEmpty** reads only atomics, because `finishOrReclaim` may call it on a worker that has just given up the actor while the next owner is already popping.
 
-The idle path, nothing held and nothing pushed, is two loads and no write. That matters because `runTurn` calls `pop` before every user message, and a write would evict a cache line that producers read on every send.
+A `pop` that finds nothing held and nothing pushed writes nothing, because a write would evict a cache line that producers read on every send.
+
+The queue links `ReceiveContext` values, not envelopes: a control message is opened by its sender in a context from a small pool of their own (`getContext` in `actor/context_pool.go`; [Chapter 8, §8.1](chap-08.md#the-pool)).
 
 ## 7.5 The ready queue
 
@@ -220,10 +224,10 @@ Both rings exist to keep locks off the common path. The global queue is a ring r
 
 | Producer | Path | Destination |
 |---|---|---|
-| A send from a turn (`ReceiveContext.Tell`, `ReceiveContext.BatchTell`) to an idle actor on the same dispatcher, whatever its mailbox; also the first start of a child spawned from a turn ([Chapter 4, §4.6](chap-04.md#46-children)) | `PID.putValue` (default mailbox), `PID.putBounded` (`BoundedMailbox`), `PID.deliver` (any other mailbox) and `PID.firePostStartFrom`, then `PID.scheduleFrom`, then `worker.scheduleLocal` | the sending worker's run-next slot; its local ring, with a `wakeSearcher`, when the slot is taken |
+| A send from a turn (`ReceiveContext.Tell`, `ReceiveContext.BatchTell`) to an idle actor on the same dispatcher, whatever its mailbox; also the first start of a child spawned from a turn ([Chapter 4, §4.6](chap-04.md#46-children)) | `PID.deliverTell` and `PID.firePostStartFrom`, then `PID.scheduleFrom`, then `worker.scheduleLocal` | the sending worker's run-next slot; its local ring, with a `wakeSearcher`, when the slot is taken |
 | The same send when the recipient is on another dispatcher | `PID.scheduleFrom` | `dispatcher.schedule`, so `readyQueue.push` |
-| A `Tell` from outside the workers (`Tell` in `actor/api.go`); the first start of an actor spawned from outside the workers | `PID.putValue`, `PID.putBounded`, `PID.deliver` and `PID.firePostStartFrom` with no worker | `readyQueue.push` |
-| An `Ask` ([Chapter 5, §5.3](chap-05.md#53-how-a-reply-gets-back)), a control message, or any other delivery that is not a `Tell` (a remote delivery, an unstashed message, a `Forward`) | `PID.deliver` | `dispatcher.scheduleHandoff`, so `readyQueue.pushHandoff` |
+| A `Tell` from outside the workers (`Tell` in `actor/api.go`); the first start of an actor spawned from outside the workers | `PID.deliverTell` and `PID.firePostStartFrom` with no worker | `readyQueue.push` |
+| An `Ask` ([Chapter 5, §5.3](chap-05.md#53-how-a-reply-gets-back)), a control message, or any other delivery that is not a `Tell` (a remote delivery, an unstashed message, a `Forward`) | `PID.doReceive` | `dispatcher.scheduleHandoff`, so `readyQueue.pushHandoff` |
 | A grain call from outside the workers, an async envelope or the shutdown `PoisonPill` of a grain ([Chapter 14, §14.3](chap-14.md#143-scheduling-and-the-turn)) | `grainPID.receive`, `grainPID.enqueueEnvelope` and `grainPID.enqueuePoisonPill` in `actor/grain_pid.go` | `dispatcher.scheduleHandoff`, so `readyQueue.pushHandoff` |
 | A one-way tell to a grain, a grain timer tick, the passivation pill of a grain | `grainPID.receiveOneWay`, `grainPID.deliverTimerTick` and `grainPID.enqueuePassivationPill` | `dispatcher.schedule`, so `readyQueue.push` |
 | Messages that waited out a supervision decision or a reinstate | `PID.scheduleWithheldWork` | `readyQueue.push` |
@@ -244,7 +248,7 @@ flowchart TD
 
 Placing a recipient in the sender's run-next slot is the Go scheduler's `runnext` rule and, as `PID.scheduleFrom` records, the way Akka's default dispatcher treats a task forked by a ForkJoinPool worker, which goes on that worker's deque. The recipient runs on the core that just wrote its message, as soon as the turn ends, and the send takes no shared lock.
 
-A parked worker reads only its hand-off channel, so it never sees what lands on another worker's ring. Both ring pushes are therefore followed by `wakeSearcher`, which wakes one parked worker to steal, unless a worker woken that way is still looking (`readyQueue.wakeSearcher`). The `searching` flag keeps it to one wake at a time, the rule the Go scheduler applies to its spinning threads. The woken worker clears the flag when it takes work or parks again, and passes the wake on when more may be waiting: after a steal, since the ring it stole from may hold more, and after popping the global ring when a backlog remains, so the workers at a backlog grow with it one wake at a time (`readyQueue.take` and `readyQueue.endSearch`). Without the wake, an actor left on the ring of a worker that is busy, or blocked in a handler, waits for that worker even while every other worker sleeps.
+A parked worker reads only its hand-off channel, so it never sees what lands on another worker's ring. Both ring pushes are therefore followed by `wakeSearcher`, which wakes one parked worker to steal, unless a worker woken that way is still looking (`readyQueue.wakeSearcher`). The `searching` flag keeps it to one wake at a time, the rule the Go scheduler applies to its spinning threads. The woken worker clears the flag when it takes work or parks again, and passes the wake on when an actor is still waiting on the global ring or on any local ring, so the workers at a backlog grow with it one wake at a time (`readyQueue.take` and `readyQueue.endSearch`). It looks at every ring, not only the one it took from, because a push made during the search woke nobody and counted on that search. A worker that steals several actors without having been woken wakes a sibling for the ones it does not run at once. Without the wake, an actor left on the ring of a worker that is busy, or blocked in a handler, waits for that worker even while every other worker sleeps.
 
 ### Run-next slot rules
 
@@ -343,6 +347,7 @@ A stopped dispatcher cannot be started again. `dispatcher.renewed` returns it un
 | A run-next chain yields to the worker's ring after `runnextChainLimit` takes | `TestReadyQueueRunnextChainYieldsToTheRing` in `actor/ready_queue_test.go` |
 | An actor left on a worker's ring runs on a sibling while that worker blocks in a handler | `TestWorkerLocalWorkIsStolenWhileTheOwnerBlocks` in `actor/worker_test.go` |
 | One parked worker at a time is woken for local work, and it ends its search when it finds work or parks again | `TestReadyQueueWakeSearcher` and `TestReadyQueueEndSearch` in `actor/ready_queue_test.go` |
+| A search that ends on one actor wakes the next searcher while another one waits on any ring, and so does a steal that leaves actors on the thief's ring | `TestReadyQueueEndSearch` and `TestReadyQueueStealWakesForTheRest` in `actor/ready_queue_test.go` |
 | A push wakes one searcher at a time, and a woken worker that leaves a backlog behind passes the wake on | `TestReadyQueuePushWakesOneSearcher` and `TestReadyQueueTakePassesTheWakeOnForABacklog` in `actor/ready_queue_test.go` |
 | A push that hands an actor to a parked worker hands the search with it, and the worker ends it on waking, before the turn | `TestReadyQueuePushHandsTheSearchOverUntilTheWorkerWakes` in `actor/ready_queue_test.go` |
 | A push for a blocking caller hands off to a parked worker whatever the search, and falls back to the global ring | `TestReadyQueuePushHandoff` in `actor/ready_queue_test.go` |

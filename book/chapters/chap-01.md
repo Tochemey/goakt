@@ -83,12 +83,8 @@ sequenceDiagram
     participant D as Dispatcher (worker pool)
     participant A as Actor.Receive
     C->>P: Tell / Ask
-    alt Tell, default or bounded mailbox, ordinary message
-        P->>M: putValue stores message, sender, context
-        P->>D: scheduleFrom if the actor was idle
-    else Tell, any other mailbox
-        P->>P: build a pooled ReceiveContext
-        P->>M: enqueue
+    alt Tell, ordinary message
+        P->>M: deliverTell enqueues an Envelope
         P->>D: scheduleFrom if the actor was idle
     else Ask, or any other send
         P->>P: build a pooled ReceiveContext
@@ -99,12 +95,12 @@ sequenceDiagram
     A-->>C: ctx.Response(...) (Ask only)
 ```
 
-1. A local `Tell` to an actor on the default mailbox, or on a `BoundedMailbox`, stores the message, its sender and its context straight into a mailbox slot, with no `ReceiveContext` of its own (`PID.putValue` and `PID.putBounded` in `actor/pid.go`; [Chapter 6, §6.2](chap-06.md#62-the-default-mailbox)). Every other send, an `Ask` among them, builds a `ReceiveContext` taken from a pool (`toReceiveContext` in `actor/api.go`). It carries the message, the sender, and for `Ask` a reply channel.
-2. `PID.deliver`, which every send that builds a context goes through, refuses a message that is not a system message with `ErrSystemShuttingDown` if the actor system is stopping. Otherwise it routes control messages to a separate system queue ([Chapter 7, §7.4](chap-07.md#74-the-system-queue)) and everything else to the mailbox, where a mailbox that refuses the message (a full bounded mailbox, for instance) turns it into an error (`actor/pid.go`; [Chapter 6](chap-06.md)). `putValue` and `putBounded` leave both cases to it.
-3. If the actor was idle, the send schedules it ([Chapter 7, §7.5](chap-07.md#75-the-ready-queue)). A `Tell`, whatever the actor's mailbox, goes through `PID.scheduleFrom` (from `PID.putValue`, `PID.putBounded` or `PID.deliver`), which puts the actor on the sending worker's own queue when the send is made from a turn of the same dispatcher (`ReceiveContext` sends pass their worker); the package-level `Tell` passes none, so the actor goes on the dispatcher's ready queue. For an `Ask`, a remote delivery and a control message, `PID.deliver` hands the actor to a parked worker (`actor/pid.go`).
+1. A send puts the message, its sender and its context in an `Envelope` (`actor/envelope.go`) and enqueues it, the same way for every mailbox ([Chapter 6, §6.1](chap-06.md#61-the-contract)). An `Ask` adds a reply channel and the moment it stops waiting (`newAskEnvelope`). The `ReceiveContext` a handler gets does not exist yet: the turn fills it from the envelope.
+2. `PID.doReceive`, which every delivery except a `Tell` goes through, refuses a message that is not a system message with `ErrSystemShuttingDown` if the actor system is stopping. Otherwise it routes control messages to a separate system queue ([Chapter 7, §7.4](chap-07.md#74-the-system-queue)) and everything else to the mailbox, where a mailbox that refuses the message (a full bounded mailbox, for instance) turns it into an error (`actor/pid.go`; [Chapter 6](chap-06.md)). `deliverTell` leaves the first two cases to it.
+3. If the actor was idle, the send schedules it ([Chapter 7, §7.5](chap-07.md#75-the-ready-queue)). A `Tell`, whatever the actor's mailbox, goes through `PID.scheduleFrom` (from `PID.deliverTell`), which puts the actor on the sending worker's own queue when the send is made from a turn of the same dispatcher (`ReceiveContext` sends pass their worker); the package-level `Tell` passes none, so the actor goes on the dispatcher's ready queue. For an `Ask`, a remote delivery and a control message, `PID.doReceive` hands the actor to a parked worker (`actor/pid.go`).
 4. A dispatcher worker runs one **turn** ([Chapter 7, §7.3](chap-07.md#73-one-turn)): it processes up to a throughput budget of messages (32 by default, `dispatcherThroughput` in `actor/dispatcher.go`; `WithThroughputBudget` in `actor/option.go` changes it), with system messages taking priority, then yields to other actors.
 
-One detail in `Ask` matters when you debug it. After the context is handed to the mailbox it can be recycled for an unrelated message, so `Ask` keeps only its own reply channel. A reply that arrives after the `Ask` gave up goes into that orphaned channel and is dropped (`actor/api.go`).
+One detail in `Ask` matters when you debug it. After the envelope is handed to the mailbox the runtime can reuse what it refers to for an unrelated message, so `Ask` keeps only its own reply channel. A reply that arrives after the `Ask` gave up goes into that orphaned channel and is dropped (`actor/api.go`).
 
 ## The repository
 

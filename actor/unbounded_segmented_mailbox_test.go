@@ -23,13 +23,17 @@
 package actor
 
 import (
+	"context"
 	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/tochemey/goakt/v4/test/data/testpb"
 )
 
 func TestUnboundedSegmentedMailbox_Basic(t *testing.T) {
@@ -38,16 +42,16 @@ func TestUnboundedSegmentedMailbox_Basic(t *testing.T) {
 	in1 := &ReceiveContext{}
 	in2 := &ReceiveContext{}
 
-	require.NoError(t, mb.Enqueue(in1))
-	require.NoError(t, mb.Enqueue(in2))
+	require.NoError(t, enqueueContext(mb, in1))
+	require.NoError(t, enqueueContext(mb, in2))
 
-	out1 := mb.Dequeue()
-	out2 := mb.Dequeue()
+	out1 := dequeueContext(mb)
+	out2 := dequeueContext(mb)
 
 	assert.Equal(t, in1, out1)
 	assert.Equal(t, in2, out2)
 	assert.True(t, mb.IsEmpty())
-	assert.Nil(t, mb.Dequeue())
+	assert.Nil(t, dequeueContext(mb))
 }
 
 func TestUnboundedSegmentedMailbox_OneProducer(t *testing.T) {
@@ -59,7 +63,7 @@ func TestUnboundedSegmentedMailbox_OneProducer(t *testing.T) {
 	wg.Go(func() {
 		cnt := 0
 		for cnt < exp {
-			if mb.Dequeue() != nil {
+			if dequeueContext(mb) != nil {
 				cnt++
 			} else {
 				runtime.Gosched()
@@ -68,7 +72,7 @@ func TestUnboundedSegmentedMailbox_OneProducer(t *testing.T) {
 	})
 
 	for range exp {
-		require.NoError(t, mb.Enqueue(new(ReceiveContext)))
+		require.NoError(t, enqueueContext(mb, new(ReceiveContext)))
 	}
 
 	wg.Wait()
@@ -87,7 +91,7 @@ func TestUnboundedSegmentedMailbox_MultipleProducers(t *testing.T) {
 	consumerWg.Go(func() {
 		cnt := 0
 		for cnt < total {
-			if mb.Dequeue() != nil {
+			if dequeueContext(mb) != nil {
 				cnt++
 			} else {
 				runtime.Gosched()
@@ -101,7 +105,7 @@ func TestUnboundedSegmentedMailbox_MultipleProducers(t *testing.T) {
 		go func() {
 			defer prodWg.Done()
 			for range perProducer {
-				_ = mb.Enqueue(new(ReceiveContext))
+				_ = enqueueContext(mb, new(ReceiveContext))
 			}
 		}()
 	}
@@ -114,46 +118,41 @@ func TestUnboundedSegmentedMailbox_MultipleProducers(t *testing.T) {
 func TestUnboundedSegmentedMailbox_Dequeue_OrderAcrossSegments(t *testing.T) {
 	mb := NewUnboundedSegmentedMailbox()
 
-	total := segmentSize*3 + 10 // span 3 full segments plus a partial
-	msgs := make([]*ReceiveContext, total)
+	total := mailboxSegmentSlots*3 + 10 // span 3 full segments plus a partial
 
 	for i := range total {
-		rc := &ReceiveContext{}
-		msgs[i] = rc
-		require.NoError(t, mb.Enqueue(rc))
+		require.NoError(t, enqueueTell(mb, context.Background(), nil, i))
 	}
 
 	require.EqualValues(t, total, mb.Len())
 
 	for i := range total {
-		got := mb.Dequeue()
+		got := dequeueContext(mb)
 		require.NotNil(t, got, "expected message at index %d", i)
-		if got != msgs[i] {
-			t.Fatalf("out of order: index=%d expected=%p got=%p", i, msgs[i], got)
-		}
+		require.Equal(t, i, got.Message())
 	}
 
 	assert.True(t, mb.IsEmpty())
 	assert.EqualValues(t, 0, mb.Len())
-	assert.Nil(t, mb.Dequeue())
+	assert.Nil(t, dequeueContext(mb))
 }
 
 func TestUnboundedSegmentedMailbox_Dequeue_Interleaved(t *testing.T) {
 	mb := NewUnboundedSegmentedMailbox()
 
-	total := segmentSize + 10 // force at least one segment rollover
+	total := mailboxSegmentSlots + 10 // force at least one segment rollover
 	msgs := make([]*ReceiveContext, 0, total)
 
 	half1 := total / 2
 	for range half1 {
 		rc := &ReceiveContext{}
 		msgs = append(msgs, rc)
-		require.NoError(t, mb.Enqueue(rc))
+		require.NoError(t, enqueueContext(mb, rc))
 	}
 
 	quarter1 := half1 / 2
 	for i := range quarter1 {
-		got := mb.Dequeue()
+		got := dequeueContext(mb)
 		require.NotNil(t, got)
 		require.Equal(t, msgs[i], got)
 	}
@@ -162,54 +161,25 @@ func TestUnboundedSegmentedMailbox_Dequeue_Interleaved(t *testing.T) {
 	for i := half1; i < total; i++ {
 		rc := &ReceiveContext{}
 		msgs = append(msgs, rc)
-		require.NoError(t, mb.Enqueue(rc))
+		require.NoError(t, enqueueContext(mb, rc))
 	}
 
 	// Dequeue remaining and validate full global order
 	for i := quarter1; i < total; i++ {
-		got := mb.Dequeue()
+		got := dequeueContext(mb)
 		require.NotNil(t, got)
 		require.Equal(t, msgs[i], got, "mismatch at global index %d", i)
 	}
 
 	assert.True(t, mb.IsEmpty())
 	assert.EqualValues(t, 0, mb.Len())
-	assert.Nil(t, mb.Dequeue())
-}
-
-func TestUnboundedSegmentedMailbox_EnqueueAdvancesLinkedTail(t *testing.T) {
-	mb := NewUnboundedSegmentedMailbox()
-
-	for range segmentSize {
-		require.NoError(t, mb.Enqueue(new(ReceiveContext)))
-	}
-
-	firstTail := mb.tail.Load()
-	require.NotNil(t, firstTail)
-
-	nextSeg := newSegment()
-	firstTail.next.Store(nextSeg)
-
-	marker := &ReceiveContext{}
-	require.NoError(t, mb.Enqueue(marker))
-	assert.Equal(t, nextSeg, mb.tail.Load())
-
-	for range segmentSize {
-		require.NotNil(t, mb.Dequeue())
-	}
-
-	got := mb.Dequeue()
-	require.NotNil(t, got)
-	assert.Equal(t, marker, got)
-	assert.True(t, mb.IsEmpty())
-	mb.Dispose()
+	assert.Nil(t, dequeueContext(mb))
 }
 
 // TestUnboundedSegmentedMailbox_CrossWorkerHandoff exercises the race that
 // occurs when dispatcher ownership of a mailbox is handed from one worker
-// goroutine to another. The outgoing worker calls IsEmpty() (reads deqIdx and
-// head) while the incoming worker calls Dequeue() (writes deqIdx and advances
-// head). Before the atomic fix, this was a data race on plain uint64/pointer.
+// goroutine to another. The outgoing worker calls IsEmpty() (reads the read index
+// and head) while the incoming worker calls Dequeue() (writes both).
 // Run with: go test -race -count=5 -run TestUnboundedSegmentedMailbox_CrossWorkerHandoff
 func TestUnboundedSegmentedMailbox_CrossWorkerHandoff(t *testing.T) {
 	mb := NewUnboundedSegmentedMailbox()
@@ -230,7 +200,7 @@ func TestUnboundedSegmentedMailbox_CrossWorkerHandoff(t *testing.T) {
 				case <-stop:
 					return
 				default:
-					_ = mb.Enqueue(new(ReceiveContext))
+					_ = enqueueContext(mb, new(ReceiveContext))
 					spins++
 					if spins%64 == 0 {
 						runtime.Gosched()
@@ -249,7 +219,7 @@ func TestUnboundedSegmentedMailbox_CrossWorkerHandoff(t *testing.T) {
 	go func() {
 		defer handoffWg.Done()
 		for range rounds {
-			mb.Dequeue()
+			dequeueContext(mb)
 		}
 	}()
 
@@ -275,7 +245,7 @@ func BenchmarkUnboundedSegmentedMailbox(b *testing.B) {
 	// single consumer
 	go func(target int64) {
 		for atomic.LoadInt64(&processed) < target {
-			if r := mb.Dequeue(); r != nil {
+			if r := dequeueContext(mb); r != nil {
 				atomic.AddInt64(&processed, 1)
 			} else {
 				runtime.Gosched()
@@ -287,9 +257,8 @@ func BenchmarkUnboundedSegmentedMailbox(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
-		msg := new(ReceiveContext)
 		for pb.Next() {
-			_ = mb.Enqueue(msg)
+			enqueueTell(mb, context.Background(), nil, nil)
 		}
 	})
 	<-done
@@ -299,36 +268,9 @@ func BenchmarkUnboundedSegmentedMailbox(b *testing.B) {
 	b.ReportMetric(opsPerSec, "ops/sec")
 }
 
-// TestUnboundedSegmentedMailbox_DrainedSegmentIsNotReused checks that a drained
-// segment is never handed to another mailbox: a producer that loaded the tail
-// before the segment filled up, and stalled, must not be able to reserve a slot
-// in another queue. The test replays Enqueue's two steps on that stale tail.
-func TestUnboundedSegmentedMailbox_DrainedSegmentIsNotReused(t *testing.T) {
-	first := NewUnboundedSegmentedMailbox()
-	stale := first.tail.Load()
-
-	for range segmentSize + 1 {
-		require.NoError(t, first.Enqueue(new(ReceiveContext)))
-	}
-
-	for range segmentSize + 1 {
-		require.NotNil(t, first.Dequeue())
-	}
-
-	second := NewUnboundedSegmentedMailbox()
-	require.NotSame(t, stale, second.head.Load())
-
-	// the stalled producer resumes on its stale tail: the segment is full, so
-	// it gets no slot there
-	idx := stale.writeIdx.Add(1) - 1
-	require.GreaterOrEqual(t, idx, uint64(segmentSize))
-	require.Nil(t, second.Dequeue())
-}
-
 // TestUnboundedSegmentedMailbox_ConcurrentMailboxesLoseNothing runs several
 // mailboxes, each with many producers and one consumer, and checks that every
-// mailbox delivers exactly what was enqueued into it. It covers the consumer
-// leaving a segment whose late reservations it had not seen yet.
+// mailbox delivers exactly what was enqueued into it.
 func TestUnboundedSegmentedMailbox_ConcurrentMailboxesLoseNothing(t *testing.T) {
 	const (
 		boxes     = 4
@@ -348,7 +290,7 @@ func TestUnboundedSegmentedMailbox_ConcurrentMailboxesLoseNothing(t *testing.T) 
 	for b := range boxes {
 		consumers.Go(func() {
 			for {
-				if mailboxes[b].Dequeue() != nil {
+				if _, ok := mailboxes[b].Dequeue(); ok {
 					received[b].Add(1)
 					continue
 				}
@@ -367,7 +309,7 @@ func TestUnboundedSegmentedMailbox_ConcurrentMailboxesLoseNothing(t *testing.T) 
 			producersWG.Go(func() {
 				defer perBox.Done()
 				for range perProd {
-					_ = mailboxes[b].Enqueue(new(ReceiveContext))
+					_ = mailboxes[b].Enqueue(Envelope{})
 				}
 			})
 		}
@@ -384,4 +326,33 @@ func TestUnboundedSegmentedMailbox_ConcurrentMailboxesLoseNothing(t *testing.T) 
 	for b := range boxes {
 		require.EqualValues(t, producers*perProd, received[b].Load(), "mailbox %d", b)
 	}
+}
+
+// TestUnboundedSegmentedMailbox_SpawnBindsIt verifies that an actor spawned on
+// the mailbox sees itself in the messages it handles, both a Tell, stored as
+// values, and an Ask, which travels in a context.
+func TestUnboundedSegmentedMailbox_SpawnBindsIt(t *testing.T) {
+	system, ctx := newReentrancySystem(t)
+	selves := make(chan *PID, 1)
+
+	pid := spawnReentrancyActor(t, system, ctx, "segmented", func(rctx *ReceiveContext) {
+		switch rctx.Message().(type) {
+		case *testpb.TestSend:
+			selves <- rctx.Self()
+		case *testpb.TestReply:
+			rctx.Response(rctx.Self().Name())
+		}
+	}, WithMailbox(NewUnboundedSegmentedMailbox()))
+
+	require.NoError(t, Tell(ctx, pid, new(testpb.TestSend)))
+	select {
+	case self := <-selves:
+		require.Same(t, pid, self)
+	case <-time.After(time.Second):
+		require.FailNow(t, "the actor handled no message")
+	}
+
+	reply, err := Ask(ctx, pid, new(testpb.TestReply), time.Second)
+	require.NoError(t, err)
+	require.Equal(t, pid.Name(), reply)
 }

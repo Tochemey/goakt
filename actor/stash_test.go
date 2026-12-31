@@ -265,3 +265,83 @@ func TestStash(t *testing.T) {
 		assertConcurrentStashedAsks(t, "StashAskAll", &MockStashAskAllActor{})
 	})
 }
+
+// TestStashMovesTheReplyGuard verifies that stashing an Ask hands the right to answer
+// it to the stashed message. The asker's channel serves another Ask once the reply is
+// in hand, so a second reply would answer that one.
+func TestStashMovesTheReplyGuard(t *testing.T) {
+	stash := func(t *testing.T, rctx *ReceiveContext) *ReceiveContext {
+		pid := newDispatchTestPID(newDispatcher(1, dispatcherThroughput))
+		withStash()(pid)
+		rctx.ctx, rctx.self, rctx.message = context.Background(), pid, new(testpb.TestReply)
+		rctx.Stash()
+		require.NoError(t, rctx.getError())
+
+		msg, ok := pid.stashState.Load().pop()
+		require.True(t, ok)
+		stashed := new(ReceiveContext)
+		stashed.open(msg, pid)
+		return stashed
+	}
+
+	t.Run("only the stashed message can reply", func(t *testing.T) {
+		current := &ReceiveContext{response: make(chan any, 1)}
+		stashed := stash(t, current)
+
+		current.Response("early")
+		require.Empty(t, current.response)
+
+		stashed.Response("late")
+		require.Equal(t, "late", <-current.response)
+	})
+
+	t.Run("a reply already sent leaves none to the stashed message", func(t *testing.T) {
+		current := &ReceiveContext{response: make(chan any, 1)}
+		current.Response("first")
+		stashed := stash(t, current)
+		require.Equal(t, "first", <-current.response)
+
+		stashed.Response("second")
+		require.Empty(t, current.response)
+	})
+
+	t.Run("without a stash buffer the handler keeps the right to reply", func(t *testing.T) {
+		current := &ReceiveContext{self: &PID{}, response: make(chan any, 1)}
+		current.Stash()
+		require.ErrorIs(t, current.getError(), errors.ErrStashBufferNotSet)
+
+		current.Response("reply")
+		require.Equal(t, "reply", <-current.response)
+	})
+
+	t.Run("an Ask gets the reply given after the unstash", func(t *testing.T) {
+		ctx := context.Background()
+		system, err := NewActorSystem("testSys", WithLogger(log.DiscardLogger))
+		require.NoError(t, err)
+		require.NoError(t, system.Start(ctx))
+		t.Cleanup(func() { require.NoError(t, system.Stop(ctx)) })
+
+		unstashed := false
+		pid, err := system.Spawn(ctx, "stasher", &MockReentrancyActor{receive: func(rctx *ReceiveContext) {
+			switch rctx.Message().(type) {
+			case *testpb.TestReply:
+				if unstashed {
+					rctx.Response("late")
+					return
+				}
+
+				rctx.Stash()
+				rctx.Response("early")
+				rctx.Tell(rctx.Self(), new(testpb.TestUnstash))
+			case *testpb.TestUnstash:
+				unstashed = true
+				rctx.Unstash()
+			}
+		}}, WithStashing())
+		require.NoError(t, err)
+
+		reply, err := Ask(ctx, pid, new(testpb.TestReply), 10*time.Second)
+		require.NoError(t, err)
+		require.Equal(t, "late", reply)
+	})
+}

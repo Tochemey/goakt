@@ -45,7 +45,7 @@ Grouped by subsystem.
 - **pid_option.go**, **pid_state.go**, **pid_tree.go**: PID options, lifecycle state, and the parent/child tree
   structure.
 - **receive_context.go**: `ReceiveContext` passed to `Receive`; messaging, stash, behaviors.
-- **context_pool.go**: Sharded lock-free pool for `ReceiveContext` objects. See
+- **context_pool.go**: Pool of the `ReceiveContext` objects that carry control messages; user messages use the worker's own. See
   [the book's chapter on the receive context](https://github.com/tochemey/goakt/blob/main/book/chapters/chap-08.md#the-pool).
 - **context.go**: `Context` passed to `PreStart` / `PostStop`.
 - **option.go**: Options for `NewActorSystem` (logger, remoting, cluster, `WithThroughputBudget`, …).
@@ -71,14 +71,17 @@ See [the book's chapter on dispatch](https://github.com/tochemey/goakt/blob/main
 
 ### Mailboxes
 
-- **mailbox.go**: `Mailbox` interface.
-- **unbounded_mailbox.go**: Standalone MPSC FIFO mailbox.
-- **embedded_mailbox.go**: Default user mailbox, built into `PID`: messages stored as values in reusable fixed-size
-  segments.
+- **mailbox.go**: `Mailbox` interface, which every mailbox implements.
+- **envelope.go**: `Envelope`: a message with its sender and context, the value a mailbox stores.
+- **routed_message.go**: What travels with an `Ask`, a remote message, or a forwarded or stashed one that has a reply
+  route.
+- **unbounded_mailbox.go**: The default mailbox: messages stored as values in reusable fixed-size segments.
 - **bounded_mailbox.go**: Capacity-capped mailbox; backpressure when full.
 - **unbounded_priority_mailbox.go**: Priority-ordered mailbox.
 - **unbounded_fair_mailbox.go**: Fair-scheduled mailbox; prevents producer starvation.
-- **unbounded_segmented_mailbox.go**: Segmented mailbox for throughput partitioning.
+- **unbounded_segmented_mailbox.go**: The default mailbox under its earlier name.
+- **priority_heap.go**: The heap behind the priority mailboxes.
+- **linked_queue.go**: Small queue of the stash and of each sender in the fair mailbox.
 
 ### Behaviour, supervision, lifecycle
 
@@ -268,6 +271,6 @@ protos/
 - [Streams](/advanced/streams): reactive pipelines on actors
 - [Distributed data](/advanced/distributed-data): CRDTs and the Replicator
 - The maintainers' book in the repository, [GoAkt from the Inside](https://github.com/tochemey/goakt/blob/main/book/README.md): implementation detail for
-  [dispatch](https://github.com/tochemey/goakt/blob/main/book/chapters/chap-07.md), [context pools](https://github.com/tochemey/goakt/blob/main/book/chapters/chap-08.md#the-pool), [remoting](https://github.com/tochemey/goakt/blob/main/book/chapters/chap-15.md),
+  [dispatch](https://github.com/tochemey/goakt/blob/main/book/chapters/chap-07.md), [receive contexts](https://github.com/tochemey/goakt/blob/main/book/chapters/chap-08.md#the-pool), [remoting](https://github.com/tochemey/goakt/blob/main/book/chapters/chap-15.md),
   [reliable delivery](https://github.com/tochemey/goakt/blob/main/book/chapters/chap-23.md), [distributed data](https://github.com/tochemey/goakt/blob/main/book/chapters/chap-24.md) and
   [streams](https://github.com/tochemey/goakt/blob/main/book/chapters/chap-25.md)

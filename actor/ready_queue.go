@@ -230,6 +230,9 @@ type readyQueue struct {
 	// rule the Go scheduler applies to its spinning threads: work pushed to
 	// local rings then wakes one thief rather than every parked worker.
 	searching atomic.Bool
+	// beforePark, when set, is called on a worker's goroutine when it has found no
+	// work and is about to park. It is set before the workers start.
+	beforePark func(workerID int)
 }
 
 // newReadyQueue constructs a readyQueue with workerCount per-worker
@@ -392,24 +395,31 @@ func (rq *readyQueue) take(workerID int) (schedulable, bool) {
 		local.takes++
 		if local.takes%globalQueueCheckInterval == 0 {
 			if s := rq.popGlobal(); s != nil {
-				return rq.endSearch(s, woken, rq.globalCount.Load() > 0)
+				return rq.endSearch(s, woken)
 			}
 		}
 
 		if s := local.takeRunnext(rq); s != nil {
-			return rq.endSearch(s, woken, false)
+			return rq.endSearch(s, woken)
 		}
 
 		if s := local.popFront(); s != nil {
-			return rq.endSearch(s, woken, false)
+			return rq.endSearch(s, woken)
 		}
 
 		if s := rq.popGlobal(); s != nil {
-			return rq.endSearch(s, woken, rq.globalCount.Load() > 0)
+			return rq.endSearch(s, woken)
 		}
 
 		if s := rq.trySteal(workerID); s != nil {
-			return rq.endSearch(s, woken, true)
+			// The rest of what was stolen is now on this worker's ring, and s
+			// may block: a worker that parked while the items moved from one
+			// ring to the other saw them on neither.
+			if !woken && local.sizeAtomic.Load() > 0 {
+				rq.wakeSearcher()
+			}
+
+			return rq.endSearch(s, woken)
 		}
 
 		if woken {
@@ -428,7 +438,7 @@ func (rq *readyQueue) take(workerID int) (schedulable, bool) {
 			// ends a spinning thread's, and not after s's turn, which may block
 			if local.handedSearch.Load() {
 				local.handedSearch.Store(false)
-				return rq.endSearch(s, true, rq.globalCount.Load() > 0)
+				return rq.endSearch(s, true)
 			}
 
 			return s, true
@@ -439,15 +449,23 @@ func (rq *readyQueue) take(workerID int) (schedulable, bool) {
 }
 
 // endSearch returns s from take. When the taking worker was woken to
-// search, it clears searching, and when more may be waiting it wakes the
-// next searcher: after a steal, since the ring it stole from may hold more,
-// and after a pop of the global ring that left a backlog behind. The Go
-// scheduler passes the wake on the same way when a spinning thread finds
-// work, so the workers at a backlog grow with it, one wake at a time.
-func (rq *readyQueue) endSearch(s schedulable, woken, more bool) (schedulable, bool) {
+// search, it clears searching and, if an actor is still waiting on the global
+// ring or on any worker's local ring, wakes the next searcher.
+//
+// Every ring is looked at, not only the one s came from. A push made while
+// this worker was searching woke nobody, counting on this search to find its
+// item. If the search ended on another item without a look around, that one
+// would wait for the worker whose ring it is on, and for ever when that worker
+// is blocked on the very actor it holds: a sender waiting for room in a full
+// BoundedMailbox. The Go scheduler passes the wake on in the same place, when a
+// spinning thread finds work.
+//
+// searching is cleared before the rings are read, and a push stores its item
+// before it reads searching, so one of the two always sees the other.
+func (rq *readyQueue) endSearch(s schedulable, woken bool) (schedulable, bool) {
 	if woken {
 		rq.searching.Store(false)
-		if more {
+		if rq.globalCount.Load() > 0 || rq.hasLocalWork() {
 			rq.wakeSearcher()
 		}
 	}
@@ -534,6 +552,10 @@ func (rq *readyQueue) trySteal(workerID int) schedulable {
 func (rq *readyQueue) parkAndTake(workerID int) (schedulable, bool) {
 	if rq.closed.Load() {
 		return nil, false
+	}
+
+	if rq.beforePark != nil {
+		rq.beforePark(workerID)
 	}
 
 	flag := &rq.idleFlags[workerID].flag

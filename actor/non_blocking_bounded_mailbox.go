@@ -29,12 +29,12 @@ import (
 )
 
 // nbSlot is a single ring-buffer cell. seq gates access so that producers
-// and the consumer never touch the same cell concurrently, and ctx holds
+// and the consumer never touch the same cell concurrently, and envelope holds
 // the stored message. The pair fits in a cache line to keep contention on
 // a single cell local.
 type nbSlot struct {
-	seq atomic.Uint64
-	ctx *ReceiveContext
+	seq      atomic.Uint64
+	envelope Envelope
 }
 
 // NonBlockingBoundedMailbox is a lock-free, bounded multi-producer,
@@ -74,9 +74,6 @@ type NonBlockingBoundedMailbox struct {
 	// to avoid false sharing with enqueuePos and neighboring allocations.
 	dequeuePos atomic.Uint64
 	_          CacheLinePadding
-	// prev is the context handed out by the last Dequeue; the consumer recycles
-	// it on the next Dequeue, once the dispatcher has finished processing it.
-	prev *ReceiveContext
 }
 
 // enforce compilation error
@@ -109,7 +106,7 @@ func NewNonBlockingBoundedMailbox(capacity int) *NonBlockingBoundedMailbox {
 //
 // Concurrency
 // - Safe for concurrent producers.
-func (m *NonBlockingBoundedMailbox) Enqueue(msg *ReceiveContext) error {
+func (m *NonBlockingBoundedMailbox) Enqueue(msg Envelope) error {
 	pos := m.enqueuePos.Load()
 
 	for {
@@ -120,7 +117,7 @@ func (m *NonBlockingBoundedMailbox) Enqueue(msg *ReceiveContext) error {
 		switch {
 		case dif == 0:
 			if m.enqueuePos.CompareAndSwap(pos, pos+1) {
-				cell.ctx = msg
+				cell.envelope = msg
 				cell.seq.Store(pos + 1)
 				return nil
 			}
@@ -132,14 +129,9 @@ func (m *NonBlockingBoundedMailbox) Enqueue(msg *ReceiveContext) error {
 	}
 }
 
-// Dequeue removes and returns the next message, or nil when the mailbox is
+// Dequeue removes and returns the next message; ok is false when the mailbox is
 // empty. FIFO order is preserved. Intended for a single consumer goroutine.
-func (m *NonBlockingBoundedMailbox) Dequeue() (msg *ReceiveContext) {
-	if m.prev != nil {
-		recycleContext(m.prev)
-		m.prev = nil
-	}
-
+func (m *NonBlockingBoundedMailbox) Dequeue() (msg Envelope, ok bool) {
 	pos := m.dequeuePos.Load()
 
 	for {
@@ -150,14 +142,13 @@ func (m *NonBlockingBoundedMailbox) Dequeue() (msg *ReceiveContext) {
 		switch {
 		case dif == 0:
 			if m.dequeuePos.CompareAndSwap(pos, pos+1) {
-				msg = cell.ctx
-				cell.ctx = nil
+				msg = cell.envelope
+				cell.envelope = Envelope{}
 				cell.seq.Store(pos + m.mask + 1)
-				m.prev = msg
-				return msg
+				return msg, true
 			}
 		case dif < 0:
-			return nil
+			return Envelope{}, false
 		default:
 			pos = m.dequeuePos.Load()
 		}

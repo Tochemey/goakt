@@ -127,7 +127,7 @@ func TestPIDSettingsApply(t *testing.T) {
 		settings.apply(pid)
 
 		assert.Nil(t, pid.supervisor, "a nil supervisor is left for newPID's default")
-		assert.Nil(t, pid.mailbox, "a nil mailbox is left for the embedded one")
+		assert.Nil(t, pid.mailbox, "a nil mailbox leaves the default one alone")
 		assert.Nil(t, pid.companion, "a nil metric provider attaches no companion")
 		assert.Nil(t, pid.initTimeout.Load())
 		assert.Same(t, strategy, pid.passivationStrategy)

@@ -25,40 +25,65 @@ package actor
 import (
 	"errors"
 	"sync"
+	"sync/atomic"
 
 	gerrors "github.com/tochemey/goakt/v4/errors"
 )
 
+// stashState holds the messages an actor has set aside.
 type stashState struct {
-	box    *UnboundedMailbox
+	box    *linkedQueue
 	locker sync.Mutex
+	// size is the number of messages in box, for StashSize, which runs on any
+	// goroutine.
+	size atomic.Int64
 }
 
-// stash adds the current message to the stash buffer. ctx is still
-// linked into the main mailbox via its intrusive `next`, so a clone
-// is enqueued instead — the original completes its main-mailbox turn.
+// push adds msg to the stash. It counts the message first, so that a pop on another
+// goroutine never makes the size negative.
+func (x *stashState) push(msg Envelope) {
+	x.size.Add(1)
+	x.box.Enqueue(msg)
+}
+
+// pop removes and returns the oldest stashed message; ok is false when there is
+// none.
+func (x *stashState) pop() (msg Envelope, ok bool) {
+	if msg, ok = x.box.Dequeue(); ok {
+		x.size.Add(-1)
+	}
+
+	return msg, ok
+}
+
+// stash adds the current message to the stash buffer.
 func (pid *PID) stash(ctx *ReceiveContext) error {
 	state := pid.stashState.Load()
 	if state == nil || state.box == nil {
 		return gerrors.ErrStashBufferNotSet
 	}
-	return state.box.Enqueue(cloneContext(ctx))
+
+	state.push(envelopeOf(ctx.ctx, ctx))
+	return nil
 }
 
 // unstash pops the oldest stashed message and re-enters it into the
-// main mailbox. The dequeued context is the stash mailbox's new
-// sentinel, so a clone is re-enqueued instead of the original.
+// main mailbox.
 func (pid *PID) unstash() error {
 	state := pid.stashState.Load()
 	if state == nil || state.box == nil {
 		return gerrors.ErrStashBufferNotSet
 	}
 
-	received := state.box.Dequeue()
-	if received == nil {
+	state.locker.Lock()
+	msg, ok := state.pop()
+	state.locker.Unlock()
+
+	if !ok {
 		return errors.New("stash buffer may be closed")
 	}
-	pid.doReceive(cloneContext(received))
+
+	pid.doReceive(msg)
 	return nil
 }
 
@@ -73,8 +98,8 @@ func (pid *PID) unstashAll() error {
 
 	state.locker.Lock()
 	for !state.box.IsEmpty() {
-		if received := state.box.Dequeue(); received != nil {
-			pid.doReceive(cloneContext(received))
+		if msg, ok := state.pop(); ok {
+			pid.doReceive(msg)
 		}
 	}
 	state.locker.Unlock()
@@ -98,11 +123,10 @@ func (pid *PID) replayStash() {
 	state.locker.Lock()
 	defer state.locker.Unlock()
 
-	for received := state.box.Dequeue(); received != nil; received = state.box.Dequeue() {
-		replayed := cloneContext(received)
-		if err := pid.mailbox.Enqueue(replayed); err != nil {
+	for msg, ok := state.pop(); ok; msg, ok = state.pop() {
+		if err := pid.mailbox.Enqueue(msg); err != nil {
 			pid.getLogger().Warn(err)
-			pid.handleReceivedError(replayed, err)
+			pid.refuse(msg, err)
 			continue
 		}
 
@@ -126,7 +150,7 @@ func (pid *PID) abandonStash() {
 	state.locker.Lock()
 	defer state.locker.Unlock()
 
-	for received := state.box.Dequeue(); received != nil; received = state.box.Dequeue() {
-		continue
+	for msg, ok := state.pop(); ok; msg, ok = state.pop() {
+		msg.discard()
 	}
 }

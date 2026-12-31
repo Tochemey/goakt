@@ -46,24 +46,24 @@ func TestUnboundedPriorityMailBox(t *testing.T) {
 		msg2 := &ReceiveContext{message: testpb.TestMessage_builder{Priority: 5}.Build()}
 		msg3 := &ReceiveContext{message: testpb.TestMessage_builder{Priority: 2}.Build()}
 
-		require.NoError(t, mailbox.Enqueue(msg1))
-		require.NoError(t, mailbox.Enqueue(msg2))
-		require.NoError(t, mailbox.Enqueue(msg3))
+		require.NoError(t, enqueueContext(mailbox, msg1))
+		require.NoError(t, enqueueContext(mailbox, msg2))
+		require.NoError(t, enqueueContext(mailbox, msg3))
 
 		// let us start dequeuing the mailbox
-		actual := mailbox.Dequeue()
+		actual := dequeueContext(mailbox)
 		msg, ok := actual.Message().(*testpb.TestMessage)
 		require.True(t, ok)
 		require.EqualValues(t, 5, msg.GetPriority())
 		require.EqualValues(t, 2, mailbox.Len())
 
-		actual = mailbox.Dequeue()
+		actual = dequeueContext(mailbox)
 		msg, ok = actual.Message().(*testpb.TestMessage)
 		require.True(t, ok)
 		require.EqualValues(t, 2, msg.GetPriority())
 		require.EqualValues(t, 1, mailbox.Len())
 
-		actual = mailbox.Dequeue()
+		actual = dequeueContext(mailbox)
 		msg, ok = actual.Message().(*testpb.TestMessage)
 		require.True(t, ok)
 		require.EqualValues(t, 1, msg.GetPriority())
@@ -85,24 +85,24 @@ func TestUnboundedPriorityMailBox(t *testing.T) {
 		msg2 := &ReceiveContext{message: testpb.TestMessage_builder{Priority: 5}.Build()}
 		msg3 := &ReceiveContext{message: testpb.TestMessage_builder{Priority: 2}.Build()}
 
-		require.NoError(t, mailbox.Enqueue(msg1))
-		require.NoError(t, mailbox.Enqueue(msg2))
-		require.NoError(t, mailbox.Enqueue(msg3))
+		require.NoError(t, enqueueContext(mailbox, msg1))
+		require.NoError(t, enqueueContext(mailbox, msg2))
+		require.NoError(t, enqueueContext(mailbox, msg3))
 
 		// let us start dequeuing the mailbox
-		actual := mailbox.Dequeue()
+		actual := dequeueContext(mailbox)
 		msg, ok := actual.Message().(*testpb.TestMessage)
 		require.True(t, ok)
 		require.EqualValues(t, 1, msg.GetPriority())
 		require.EqualValues(t, 2, mailbox.Len())
 
-		actual = mailbox.Dequeue()
+		actual = dequeueContext(mailbox)
 		msg, ok = actual.Message().(*testpb.TestMessage)
 		require.True(t, ok)
 		require.EqualValues(t, 2, msg.GetPriority())
 		require.EqualValues(t, 1, mailbox.Len())
 
-		actual = mailbox.Dequeue()
+		actual = dequeueContext(mailbox)
 		msg, ok = actual.Message().(*testpb.TestMessage)
 		require.True(t, ok)
 		require.EqualValues(t, 5, msg.GetPriority())
@@ -123,18 +123,18 @@ func TestUnboundedPriorityMailBox(t *testing.T) {
 		msg2 := &ReceiveContext{message: testpb.TestMessage_builder{Priority: 5}.Build()}
 		msg3 := &ReceiveContext{message: testpb.TestMessage_builder{Priority: 2}.Build()}
 
-		require.NoError(t, mailbox.Enqueue(msg1))
-		require.NoError(t, mailbox.Enqueue(msg2))
-		require.NoError(t, mailbox.Enqueue(msg3))
+		require.NoError(t, enqueueContext(mailbox, msg1))
+		require.NoError(t, enqueueContext(mailbox, msg2))
+		require.NoError(t, enqueueContext(mailbox, msg3))
 
-		actual := mailbox.Dequeue()
+		actual := dequeueContext(mailbox)
 		require.NotNil(t, actual)
-		actual = mailbox.Dequeue()
+		actual = dequeueContext(mailbox)
 		require.NotNil(t, actual)
-		actual = mailbox.Dequeue()
+		actual = dequeueContext(mailbox)
 		require.NotNil(t, actual)
 		require.True(t, mailbox.IsEmpty())
-		actual = mailbox.Dequeue()
+		actual = dequeueContext(mailbox)
 		require.Nil(t, actual)
 	})
 }

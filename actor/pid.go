@@ -155,28 +155,18 @@ type PID struct {
 	// and when it gives it up.
 	schedState dispatchState
 
-	// ctxShard selects the context-pool shard used for messages delivered
-	// to this actor. Assigned round-robin at construction so concurrently
-	// active actors draw from distinct pool shards instead of contending
-	// on one.
-	ctxShard uint32
-
 	// metricsEnabled records whether a metric provider is wired to this actor.
 	// It is written once in newPID and only read afterwards, which is what lets
 	// the message path gate the mailbox counters on a plain field read instead
 	// of on a provider lookup.
 	metricsEnabled bool
 
-	// mailboxTail is the segment producers claim slots in; see mailboxHead.
-	// Producers read it on every enqueue and replace it when they link a new
-	// segment.
-	mailboxTail atomic.Pointer[mailboxSegment]
-
-	// embedded is the state of the default mailbox, nil when a spawn option
-	// supplied a custom one. It is set once in newPID and never changes, so
-	// Tell reads it without synchronization to choose the path that stores a
-	// message as values instead of in a pooled ReceiveContext.
-	embedded *embeddedMailboxState
+	// mailbox holds the user messages, drained by runTurn up to the dispatcher's
+	// per-turn throughput budget. Every send and every turn goes through it in
+	// the same way, whichever mailbox the actor has. It is set once at
+	// construction, so producers read it without synchronization. It is an
+	// UnboundedMailbox unless a spawn option supplied another one.
+	mailbox Mailbox
 
 	// dispatcher is cached from the actor system at construction time so
 	// the hot-path doReceive can schedule this actor without an interface
@@ -207,10 +197,6 @@ type PID struct {
 	// specifies the actor address
 	address *address.Address
 	path    Path
-
-	// mailbox holds user messages in FIFO order, drained by runTurn up
-	// to the dispatcher's per-turn throughput budget.
-	mailbox Mailbox
 
 	remoting remoteclient.Client
 
@@ -255,15 +241,6 @@ type PID struct {
 	// worker's own queue (see PID.scheduleFrom). Written twice per turn by the
 	// consumer.
 	turnWorker atomic.Pointer[worker]
-
-	// mailboxHead and mailboxTail are the first and last segments of the
-	// default user mailbox, embedded in the PID so an ordinary actor holds no
-	// separate mailbox object; see embedded_mailbox.go. Both stay nil until the
-	// first message, and for good when a custom mailbox is used.
-	//
-	// The consumer, the processing turn, moves mailboxHead when it finishes a
-	// segment and no producer ever reads it.
-	mailboxHead atomic.Pointer[mailboxSegment]
 
 	// latestReceiveTimeNano stores the latest receive timestamp as UnixNano (int64).
 	// Using atomic.Int64 instead of atomic.Time avoids the interface-boxing
@@ -356,6 +333,20 @@ var (
 	_ schedulable            = (*PID)(nil)
 )
 
+// newPIDWithDefaultMailbox returns a new PID with the mailbox an actor gets when no
+// spawn option supplies another one. The two are one allocation, which is smaller
+// than two apart: the lifecycle fields that end the PID keep the mailbox off the
+// cache lines of the message path. Unlike NewUnboundedMailbox it puts no pad after the
+// mailbox, which would take every actor to the next size class.
+func newPIDWithDefaultMailbox() *PID {
+	inline := new(struct {
+		pid     PID
+		mailbox UnboundedMailbox
+	})
+	inline.pid.mailbox = &inline.mailbox
+	return &inline.pid
+}
+
 // newPID creates a new pid. settings, when not nil, are applied first, then
 // opts in order; a spawn passes the settings every actor gets as one value
 // and keeps opts for what its spawn config adds.
@@ -370,14 +361,17 @@ func newPID(ctx context.Context, address *address.Address, actor Actor, settings
 		return nil, err
 	}
 
-	pid := &PID{
-		actor:                 actor,
-		latestReceiveTimeNano: atomic.Int64{},
-		address:               address,
-		path:                  newPath(address),
+	var pid *PID
+	if settings != nil && settings.mailbox != nil {
+		pid = new(PID)
+	} else {
+		pid = newPIDWithDefaultMailbox()
 	}
 
-	pid.ctxShard = nextContextShard()
+	pid.actor = actor
+	pid.address = address
+	pid.path = newPath(address)
+
 	pid.initMaxRetries.Store(DefaultInitMaxRetries)
 	pid.latestReceiveDuration.Store(0)
 	pid.processedCount.Store(0)
@@ -396,15 +390,6 @@ func newPID(ctx context.Context, address *address.Address, actor Actor, settings
 
 	for _, opt := range opts {
 		opt(pid)
-	}
-
-	// Install the default user mailbox unless a spawn option supplied a custom
-	// one. The default runs on the PID's own segment pointers through
-	// (*embeddedMailbox)(pid), and its first segment is allocated on the first
-	// message. A custom mailbox leaves embedded and the segment pointers nil.
-	if pid.mailbox == nil {
-		pid.embedded = newEmbeddedMailboxState(pid)
-		pid.mailbox = (*embeddedMailbox)(pid)
 	}
 
 	// resolved once, right after the options wired the provider, so the message
@@ -1204,7 +1189,7 @@ func (pid *PID) StashSize() uint64 {
 	if state == nil || state.box == nil {
 		return 0
 	}
-	return uint64(state.box.Len())
+	return uint64(state.size.Load())
 }
 
 // PipeTo runs task asynchronously and, on success, delivers the result to to's mailbox.
@@ -1324,23 +1309,19 @@ func (pid *PID) Ask(ctx context.Context, to *PID, message any, timeout time.Dura
 		return nil, gerrors.ErrInvalidTimeout
 	}
 
-	receiveContext := getContext(to.ctxShard)
-	receiveContext.build(ctx, pid, to, message, false)
-	receiveContext.deadline = askDeadline(ctx, timeout)
-	responseCh := receiveContext.response
+	envelope, responseCh := newAskEnvelope(ctx, pid, message, askDeadline(ctx, timeout))
 
-	// doReceive hands the context to the mailbox; it can be recycled and
-	// rebuilt for an unrelated message at any point after, so only the
-	// per-request response channel captured above may be touched from here
-	// on. A reply arriving after this Ask gives up lands in that
-	// unreachable channel and is dropped with it.
+	// doReceive hands the envelope over; it can be reused for an unrelated
+	// message at any point after, so only the per-request response channel
+	// may be touched from here on. A reply arriving after this Ask gives up
+	// lands in that unreachable channel and is dropped with it.
 	//
 	// The timeout is armed before the handoff so that nothing runs between the
 	// handoff and the wait: the worker woken by the handoff runs as soon as this
 	// goroutine blocks. It is delivered into responseCh (see askTimer).
 	turnWorker := pid.currentWorker()
 	timeoutTimer := startAskTimer(responseCh, timeout)
-	to.deliver(receiveContext, turnWorker, false)
+	to.doReceive(envelope)
 
 	// A turn about to wait for a reply hands the actor it readied, if any,
 	// to another worker: the reply may depend on that actor running.
@@ -2169,8 +2150,7 @@ func (pid *PID) trackRemoteHold(share *inet.CreditShare) {
 
 // tell is Tell for a sender that may be running a turn. turnWorker is the
 // worker running that turn, or nil when the send does not come from a turn. It
-// decides where an idle recipient is scheduled (see scheduleFrom) and what a
-// send that has to wait for room in a mailbox hands off first (see deliver).
+// decides where an idle recipient is scheduled (see scheduleFrom).
 func (pid *PID) tell(ctx context.Context, to *PID, message any, turnWorker *worker) error {
 	state := to.state.Load()
 	if state&uint32(remoteState) != 0 {
@@ -2182,18 +2162,7 @@ func (pid *PID) tell(ctx context.Context, to *PID, message any, turnWorker *work
 		return gerrors.ErrDead
 	}
 
-	if to.embedded != nil {
-		if to.putValue(ctx, pid, message, turnWorker) {
-			return nil
-		}
-	} else if bounded, ok := to.mailbox.(*BoundedMailbox); ok && to.putBounded(ctx, bounded, pid, message, turnWorker) {
-		return nil
-	}
-
-	receiveContext := getContext(to.ctxShard)
-	receiveContext.build(ctx, pid, to, message, true)
-
-	to.deliver(receiveContext, turnWorker, true)
+	to.deliverTell(ctx, pid, message, turnWorker)
 	return nil
 }
 
@@ -2223,62 +2192,26 @@ func (pid *PID) batchTell(ctx context.Context, to *PID, messages []any, turnWork
 	return nil
 }
 
-// putValue delivers a Tell into the default mailbox as values, without a
-// pooled ReceiveContext, and schedules the actor if it was idle. It reports
-// false, delivering nothing, for a message the general path must handle: a
-// control message, which goes to the system queue, or any message while the
-// actor system is stopping, which deliver refuses.
+// deliverTell puts a Tell in the actor's mailbox and schedules the actor if it
+// was idle. It is the same for every mailbox: the message goes in an
+// Envelope through Mailbox.Enqueue. A message the mailbox refuses is
+// dead-lettered.
 //
-// Like build for an asynchronous send, it detaches a cancelable context from
-// its cancellation, since the message outlives the send.
-func (pid *PID) putValue(ctx context.Context, from *PID, message any, turnWorker *worker) bool {
-	if isControlMessage(message) {
-		return false
-	}
-
-	if system := pid.actorSystem; system != nil && system.isStopping() {
-		return false
-	}
-
-	if ctx.Done() != nil {
-		ctx = context.WithoutCancel(ctx)
-	}
-
-	(*embeddedMailbox)(pid).put(ctx, from, message)
-	if pid.metricsEnabled {
-		// the message is queued and waiting: count it for actor.mailbox.size.
-		pid.mailboxEnqueued.Add(1)
-	}
-
-	if pid.schedState.TrySchedule() {
-		pid.scheduleFrom(turnWorker)
-	}
-
-	return true
-}
-
-// putBounded is putValue for an actor whose mailbox is a BoundedMailbox. It also
-// reports false for a message the disposed mailbox refuses, which deliver turns
-// into a dead letter.
+// A control message, which goes to the system queue, and any message sent while
+// the actor system is stopping go through doReceive.
 //
-// Callers ask for the concrete mailbox type, not for an interface: a type that
-// embeds a BoundedMailbox would satisfy the interface too, and its own Enqueue
-// would be bypassed.
-func (pid *PID) putBounded(ctx context.Context, mailbox *BoundedMailbox, from *PID, message any, turnWorker *worker) bool {
-	if isControlMessage(message) {
-		return false
+// turnWorker is as in tell.
+func (pid *PID) deliverTell(ctx context.Context, from *PID, message any, turnWorker *worker) {
+	envelope := newTellEnvelope(ctx, from, message)
+	if system := pid.actorSystem; isControlMessage(message) || (system != nil && system.isStopping()) {
+		pid.doReceive(envelope)
+		return
 	}
 
-	if system := pid.actorSystem; system != nil && system.isStopping() {
-		return false
-	}
-
-	if ctx.Done() != nil {
-		ctx = context.WithoutCancel(ctx)
-	}
-
-	if err := mailbox.put(ctx, from, pid, message, turnWorker); err != nil {
-		return false
+	if err := pid.mailbox.Enqueue(envelope); err != nil {
+		pid.getLogger().Warn(err)
+		pid.refuse(envelope, err)
+		return
 	}
 
 	if pid.metricsEnabled {
@@ -2289,8 +2222,6 @@ func (pid *PID) putBounded(ctx context.Context, mailbox *BoundedMailbox, from *P
 	if pid.schedState.TrySchedule() {
 		pid.scheduleFrom(turnWorker)
 	}
-
-	return true
 }
 
 // currentWorker returns the worker running the actor's turn, or nil between
@@ -2325,55 +2256,25 @@ func (pid *PID) scheduleFrom(turnWorker *worker) {
 // and schedules the actor onto the dispatcher if it is not already in
 // flight. This is the entry point for internal message delivery that
 // may carry control-plane messages (PoisonPill, Panicking, etc.).
-func (pid *PID) doReceive(receiveCtx *ReceiveContext) {
-	pid.deliver(receiveCtx, nil, false)
-}
-
-// deliver puts a message on the actor's system queue or user mailbox and
-// schedules the actor if it was idle. A message the mailbox refuses is
-// dead-lettered.
-//
-// turnWorker is the worker running the sender's turn, nil when there is none. A
-// BoundedMailbox hands the actor in that worker's run-next slot to another
-// worker before the send waits for room.
-//
-// isTell tells a Tell from the other deliveries. Its sender does not wait for
-// the message to be handled, so an idle actor goes where putValue puts it, on
-// the sending turn's own worker. Every other sender waits for the message to be
-// handled, an Ask, or is a system or remote delivery, so the actor is handed to
-// a parked worker directly, as it is for a control message; see
-// readyQueue.pushHandoff.
-func (pid *PID) deliver(receiveCtx *ReceiveContext, turnWorker *worker, isTell bool) {
-	msg := receiveCtx.Message()
+func (pid *PID) doReceive(envelope Envelope) {
+	message := envelope.Message()
 
 	if system := pid.actorSystem; system != nil && system.isStopping() {
-		if !isSystemMessage(msg) {
-			pid.handleReceivedError(receiveCtx, gerrors.ErrSystemShuttingDown)
-			// The refused context never enters the mailbox: repay its remote
-			// credit share now instead of pinning the peer's window until
-			// this actor's own teardown runs releaseAll.
-			receiveCtx.releaseRemoteHold()
+		if !isSystemMessage(message) {
+			pid.refuse(envelope, gerrors.ErrSystemShuttingDown)
 			return
 		}
 	}
 
-	if isControlMessage(msg) {
-		pid.systemQueue.push(receiveCtx)
-		isTell = false
+	if isControlMessage(message) {
+		received := getContext()
+		received.open(envelope, pid)
+		pid.systemQueue.push(received)
+		pid.setState(controlPendingState, true)
 	} else {
-		var err error
-		if bounded, ok := pid.mailbox.(*BoundedMailbox); ok && turnWorker != nil {
-			err = bounded.enqueueFrom(receiveCtx, turnWorker)
-		} else {
-			err = pid.mailbox.Enqueue(receiveCtx)
-		}
-
-		if err != nil {
+		if err := pid.mailbox.Enqueue(envelope); err != nil {
 			pid.getLogger().Warn(err)
-			pid.handleReceivedError(receiveCtx, err)
-			// The refused context never enters the mailbox, so no dequeue or
-			// recycle will ever release its remote credit share.
-			receiveCtx.releaseRemoteHold()
+			pid.refuse(envelope, err)
 			return
 		}
 
@@ -2384,16 +2285,19 @@ func (pid *PID) deliver(receiveCtx *ReceiveContext, turnWorker *worker, isTell b
 		}
 	}
 
-	if !pid.schedState.TrySchedule() {
-		return
+	// Every sender on this path waits for the message to be handled, an Ask,
+	// or is a system or remote delivery, so the actor is handed to a parked
+	// worker directly; see readyQueue.pushHandoff.
+	if pid.schedState.TrySchedule() {
+		pid.dispatcher.scheduleHandoff(pid)
 	}
+}
 
-	if isTell {
-		pid.scheduleFrom(turnWorker)
-		return
-	}
-
-	pid.dispatcher.scheduleHandoff(pid)
+// refuse dead-letters a message that did not enter the mailbox because of err. No
+// turn will ever see the message, so its remote credit is repaid here.
+func (pid *PID) refuse(envelope Envelope, err error) {
+	pid.handleReceivedErrorWithMessage(envelope.sender, envelope.Message(), err)
+	envelope.discard()
 }
 
 // runTurn implements schedulable. A dispatcher worker calls this after
@@ -2429,13 +2333,9 @@ func (pid *PID) runTurn(turnWorker *worker) {
 		turnWorker.beginTurn(now)
 
 		for range turnWorker.dispatcher.throughput {
-			// PostStart goes first at every message boundary, not only at the
-			// start of the turn: a restart can arm it while this turn is already
-			// running, and the messages still queued must not run ahead of it.
-			pid.runPendingPostStart(now)
-
-			if sysMsg := pid.systemQueue.pop(); sysMsg != nil {
-				pid.dispatchOne(sysMsg, now)
+			// Control messages and PostStart go first at every message boundary, not
+			// only at the start of the turn: they can arrive while it is running.
+			if pid.isStateSet(controlPendingState) && pid.handlePendingControl(now) {
 				continue
 			}
 
@@ -2453,8 +2353,8 @@ func (pid *PID) runTurn(turnWorker *worker) {
 				continue
 			}
 
-			received := pid.mailbox.Dequeue()
-			if received == nil {
+			msg, ok := pid.mailbox.Dequeue()
+			if !ok {
 				pid.turnWorker.Store(nil)
 				if pid.finishOrReclaim() {
 					return
@@ -2470,6 +2370,8 @@ func (pid *PID) runTurn(turnWorker *worker) {
 				pid.mailboxDequeued.Add(1)
 			}
 
+			received := &turnWorker.turnContext
+			received.open(msg, pid)
 			pid.dispatchOne(received, now)
 		}
 
@@ -2574,11 +2476,9 @@ func (pid *PID) resumeAfterSupervision() {
 	pid.scheduleWithheldWork()
 }
 
-// dispatchOne routes a single message to its handler. Release is owned by
-// the queues: UnboundedMailbox.Dequeue reclaims the previous sentinel, the
-// embedded mailbox the previously returned pooled context (its turn context is
-// never pooled), and systemQueue.pop the previously popped message. dispatchOne
-// must not return the context here or the mailbox would hand out an in-use head.
+// dispatchOne routes a single message to its handler. The caller owns received
+// and reuses it afterwards: runTurn opens the worker's context for the next user
+// message, and systemQueue.pop recycles the previously popped one.
 func (pid *PID) dispatchOne(received *ReceiveContext, now time.Time) {
 	// The message has left the mailbox: grant back any remote credit share
 	// now, so flow control tracks mailbox residency rather than processing
@@ -2765,7 +2665,7 @@ func (pid *PID) registerRequestState(state *requestState) error {
 
 	if state.mode == reentrancy.StashNonReentrant {
 		if pid.stashState.Load() == nil {
-			pid.stashState.Store(&stashState{box: NewUnboundedMailbox()})
+			pid.stashState.Store(&stashState{box: newLinkedQueue()})
 		}
 		reentrant.blockingCount.Inc()
 	}
@@ -2847,9 +2747,7 @@ func (pid *PID) enqueueAsyncError(ctx context.Context, correlationID string, err
 		Error:         err.Error(),
 	}
 
-	receiveContext := getContext(pid.ctxShard)
-	receiveContext.build(ctx, pid, pid, response, true)
-	pid.doReceive(receiveContext)
+	pid.doReceive(newTellEnvelope(ctx, pid, response))
 	return nil
 }
 
@@ -3328,9 +3226,7 @@ func (pid *PID) freeWatchers(ctx context.Context, watchers []*PID) {
 // suspended target, but control messages are handled while an actor is
 // suspended, so a Terminated must not be lost to the suspension.
 func (pid *PID) tellSuspended(ctx context.Context, to *PID, message any) {
-	receiveContext := getContext(to.ctxShard)
-	receiveContext.build(ctx, pid, to, message, true)
-	to.doReceive(receiveContext)
+	to.doReceive(newTellEnvelope(ctx, pid, message))
 }
 
 // freeWatchees releases all actors that have been watched by this actor.
@@ -3902,13 +3798,11 @@ func (pid *PID) handleCompletion(ctx context.Context, config *pipeConfig, comple
 		return
 	}
 
-	// A piped result is an ordinary message, not an Ask: it is built as a
-	// Tell is, in a pooled context with no reply channel, and detached from
-	// the cancellation of ctx, which the timeout above cancels as this
-	// function returns, before the receiver handles the message.
-	messageContext := getContext(to.ctxShard)
-	messageContext.build(ctx, pid, to, result, true)
-	to.doReceive(messageContext)
+	// A piped result is an ordinary message, not an Ask: it is sent as a Tell
+	// is, with no reply channel, and detached from the cancellation of ctx,
+	// which the timeout above cancels as this function returns, before the
+	// receiver handles the message.
+	to.doReceive(newTellEnvelope(ctx, pid, result))
 }
 
 // handlePanicking watches for child actor's failure and act based upon the supervisory strategy
@@ -4188,9 +4082,10 @@ func (pid *PID) getDeadlettersCount(ctx context.Context) int64 {
 // mailbox cannot refuse it. init calls it once PreStart has succeeded and
 // before the actor is marked running.
 func (pid *PID) armPostStart(ctx context.Context) {
-	receiveContext := getContext(pid.ctxShard)
-	receiveContext.build(ctx, pid.ActorSystem().NoSender(), pid, new(PostStart), true)
+	receiveContext := getContext()
+	receiveContext.open(newTellEnvelope(ctx, pid.ActorSystem().NoSender(), new(PostStart)), pid)
 	pid.postStart.Store(receiveContext)
+	pid.setState(controlPendingState, true)
 }
 
 // firePostStart schedules a turn so the armed PostStart runs even when no
@@ -4224,13 +4119,33 @@ func (pid *PID) firePostStartFrom(turnWorker *worker) {
 	}
 }
 
+// handlePendingControl runs the pending PostStart, if any, and then hands the actor
+// the next control message. It returns false when there was no control message, and
+// the turn then goes on with the user messages.
+//
+// The turn calls it while controlPendingState is set. The bit is cleared before the
+// queue is read, and a sender sets it after its push, so a message this call does
+// not see leaves the bit set for the next one. It is set again after a message
+// because more may follow it, and because the pop that finds none releases the last.
+func (pid *PID) handlePendingControl(now time.Time) bool {
+	pid.setState(controlPendingState, false)
+	// PostStart goes ahead of the messages still queued when a restart arms it.
+	pid.runPendingPostStart(now)
+
+	received := pid.systemQueue.pop()
+	if received == nil {
+		return false
+	}
+
+	pid.setState(controlPendingState, true)
+	pid.dispatchOne(received, now)
+	return true
+}
+
 // runPendingPostStart runs the pending PostStart, if any, and releases its
-// context. The turn owner calls it before every message, so the common case,
-// nothing pending, costs one atomic load of a line the turn already has and
-// no write; the processing benchmarks show no measurable cost. Only the turn
-// owner clears the slot, so a pending message seen by the load is still
-// there for the swap. PostStart goes straight to the behavior and is never
-// stashed: no request can be in flight before an incarnation has started.
+// context. Only the turn owner clears the slot, so a pending message seen by the
+// load is still there for the swap. PostStart goes straight to the behavior and is
+// never stashed: no request can be in flight before an incarnation has started.
 func (pid *PID) runPendingPostStart(now time.Time) {
 	if pid.postStart.Load() == nil {
 		return

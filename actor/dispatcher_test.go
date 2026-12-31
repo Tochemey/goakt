@@ -23,6 +23,7 @@
 package actor
 
 import (
+	"context"
 	"runtime"
 	"sync/atomic"
 	"testing"
@@ -36,6 +37,22 @@ func TestDispatcherWorkerCountFloor(t *testing.T) {
 	// Cannot portably set GOMAXPROCS very low, but we can at least confirm
 	// the function returns a sane positive value >= 2.
 	require.GreaterOrEqual(t, dispatcherWorkerCount(), 2)
+}
+
+// TestDispatcherParkingWorkerForgetsItsLastMessage verifies that a worker that finds
+// no work lets go of the actor it ran last and of the message it handed it, before
+// it sleeps.
+func TestDispatcherParkingWorkerForgetsItsLastMessage(t *testing.T) {
+	d := newDispatcher(1, dispatcherThroughput)
+	turnContext := &d.workers[0].turnContext
+	turnContext.open(newTellEnvelope(context.Background(), &PID{}, "message"), &PID{})
+
+	// work on the global queue sends the worker back instead of to sleep
+	d.readyQueue.push(NewMockSchedulable(1))
+	got, ok := d.readyQueue.parkAndTake(0)
+	require.True(t, ok)
+	require.Nil(t, got)
+	require.Equal(t, new(ReceiveContext), turnContext)
 }
 
 func TestDispatcherStartSignalStopIdempotent(t *testing.T) {

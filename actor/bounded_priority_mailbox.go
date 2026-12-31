@@ -23,7 +23,6 @@
 package actor
 
 import (
-	hp "container/heap"
 	"sync/atomic"
 
 	gerrors "github.com/tochemey/goakt/v4/errors"
@@ -38,15 +37,14 @@ import (
 // non-blocking and returns gerrors.ErrMailboxFull, which the dispatcher routes
 // to the dead-letter stream; the excess message is discarded rather than
 // stalling the producer goroutine. The single consumer drains the intake into
-// the heap before each dequeue; the heap is preallocated at capacity and never
-// grows, so the consumer path is allocation free too.
+// the heap before each dequeue; the heap grows with the backlog, up to capacity.
 //
 // Ordering among messages of equal priority is unspecified. Use
 // BoundedStablePriorityMailbox when FIFO tiebreaking is required.
 type BoundedPriorityMailbox struct {
-	intake   priorityIntake
-	heap     *heap
-	prev     *ReceiveContext
+	// intake holds the messages the consumer has not moved to heap yet.
+	intake   UnboundedMailbox
+	heap     priorityHeap
 	capacity int64
 	length   int64
 }
@@ -58,58 +56,27 @@ var _ Mailbox = (*BoundedPriorityMailbox)(nil)
 // capacity, ordered by the priority function. Capacity must be a positive
 // integer.
 func NewBoundedPriorityMailbox(capacity int, priorityFunc PriorityFunc) *BoundedPriorityMailbox {
-	h := &heap{
-		items:        make([]*ReceiveContext, 0, capacity),
-		priorityFunc: priorityFunc,
-	}
-
-	hp.Init(h)
-
 	return &BoundedPriorityMailbox{
-		heap:     h,
+		heap:     priorityHeap{priorityFunc: priorityFunc},
 		capacity: int64(capacity),
 	}
 }
 
 // Enqueue places the given message in the mailbox. It is lock-free, never
 // blocks, and returns gerrors.ErrMailboxFull when the mailbox is at capacity.
-func (q *BoundedPriorityMailbox) Enqueue(msg *ReceiveContext) error {
+func (q *BoundedPriorityMailbox) Enqueue(msg Envelope) error {
 	if atomic.AddInt64(&q.length, 1) > q.capacity {
 		atomic.AddInt64(&q.length, -1)
 		return gerrors.ErrMailboxFull
 	}
 
-	q.intake.push(msg)
-	return nil
+	return q.intake.Enqueue(msg)
 }
 
-// Dequeue returns the highest-priority message, or nil when the mailbox is
+// Dequeue returns the highest-priority message; ok is false when the mailbox is
 // empty. It must be called by a single consumer.
-func (q *BoundedPriorityMailbox) Dequeue() (msg *ReceiveContext) {
-	if q.prev != nil {
-		recycleContext(q.prev)
-		q.prev = nil
-	}
-
-	if atomic.LoadInt64(&q.length) == 0 {
-		return nil
-	}
-
-	for n := q.intake.drain(); n != nil; {
-		next := chainNext(n)
-		chainUnlink(n)
-		hp.Push(q.heap, n)
-		n = next
-	}
-
-	if q.heap.Len() == 0 {
-		return nil
-	}
-
-	msg = hp.Pop(q.heap).(*ReceiveContext)
-	atomic.AddInt64(&q.length, -1)
-	q.prev = msg
-	return msg
+func (q *BoundedPriorityMailbox) Dequeue() (msg Envelope, ok bool) {
+	return q.heap.take(&q.intake, &q.length)
 }
 
 // IsEmpty returns true when the mailbox is empty
