@@ -508,10 +508,6 @@ func (x *Address) validate() error {
 		if x.Parent().Host() != x.Host() || x.Parent().Port() != x.Port() {
 			return errors.Join(verr, ErrInvalidHostAddress)
 		}
-
-		if x.Parent().Name() == x.Name() {
-			return errors.Join(verr, ErrInvalidName)
-		}
 	}
 
 	return verr

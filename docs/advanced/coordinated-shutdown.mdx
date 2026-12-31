@@ -20,6 +20,7 @@ When `Stop(ctx)` is called, the system:
 8. Leaves cluster and stops remoting
 
 From the first step on, the node activates no new grains. See [Grain lifecycle](/grains/overview#during-shutdown).
+It creates no new actors either: `Spawn` and `SpawnChild` return `ErrActorSystemNotStarted`, in a shutdown hook too.
 
 Shutdown is best-effort: it continues even if individual steps fail, collecting errors. A configurable `shutdownTimeout`
 (default: 5 minutes) bounds the total time.

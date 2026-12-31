@@ -80,6 +80,11 @@ func (x *MyActor) PreStart(*actor.Context) error {
 func (x *MyActor) Receive(ctx *actor.ReceiveContext) {
 	switch ctx.Message().(type) {
 	case *actor.PostStart:
+		// the children are MyActors too: only the top one spawns
+		if ctx.Self().Name() != "actor1" {
+			return
+		}
+
 		ctx.Spawn("child", &MyActor{})
 		_, err := ctx.Self().SpawnChild(ctx.Context(), "child2", &MyActor{})
 		if err != nil {

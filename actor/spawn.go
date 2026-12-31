@@ -75,6 +75,9 @@ import (
 // the actor is stopped and the error is returned, so a failed spawn leaves
 // nothing behind.
 //
+// Once the actor system is shutting down, no actor is created on this node and
+// ErrActorSystemNotStarted is returned.
+//
 // Parameters:
 //   - ctx: A context used to control cancellation and timeouts during the spawn process.
 //   - name: A unique identifier for the actor within the local actor system. It starts with a letter or a
@@ -803,6 +806,11 @@ func (x *actorSystem) spawnSingletonWithRole(ctx context.Context, cl cluster.Clu
 // keeping name-based spawns (regular, function-based, singleton, and children)
 // idempotent. When key is empty the function runs without coordination.
 //
+// Every local spawn goes through here, so this is where one is refused with
+// ErrActorSystemNotStarted once the system is shutting down. Shutdown stops each
+// actor after its children: actors still running could otherwise add children as
+// fast as it stops them, and it would not return.
+//
 // The winning caller runs fn on its own goroutine and returns its result. The
 // wait of the other callers is context-aware: a caller whose ctx expires stops
 // waiting and returns ctx.Err() while the in-flight spawn completes undisturbed
@@ -816,6 +824,10 @@ func (x *actorSystem) spawnSingletonWithRole(ctx context.Context, cl cluster.Clu
 // actor's PreStart): such a re-entrant call coalesces onto its own in-flight
 // execution and only unblocks with an error once the caller's context expires.
 func (x *actorSystem) runSpawnActivation(ctx context.Context, key string, fn func() (*PID, error)) (*PID, error) {
+	if x.isStopping() {
+		return nil, gerrors.ErrActorSystemNotStarted
+	}
+
 	if key == "" {
 		return fn()
 	}

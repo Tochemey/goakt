@@ -80,7 +80,7 @@ flowchart TD
 **The decision is the failing actor's own.** `PID.notifyParent` runs on the supervision goroutine and uses the **failing actor's** supervisor, the one passed to its own spawn with `WithSupervisor`:
 
 1. It ignores `ErrDead`.
-2. It looks for a rule with `directiveFor`. **With no rule, it suspends the actor and returns.** The parent is not told, and nothing reinstates the actor.
+2. It looks for a rule with `directiveFor`. **With no rule, it suspends the actor and returns.** The parent is not told, and nothing reinstates the actor. A warning with the actor's name and the error is the only trace in the log.
 3. With a rule and a parent:
    - **Resume is carried out here**, without the parent. It counts the failure, marks the next passivation check to be skipped and reinstates the actor if an earlier failure had suspended it. The comment explains why: not suspending avoids a moment in which the actor looks stopped.
    - Any other directive suspends the actor and sends the parent a `commands.Panicking` carrying the directive, the strategy and the supervisor. The send's error is discarded, and `Tell` refuses a target that is suspended, stopping or passivating, so a failure reported to a parent in that state is lost and the child stays suspended.
