@@ -34,9 +34,6 @@ var (
 	// ErrInvalidHostAddress is returned when the given address host and its parent host are different.
 	ErrInvalidHostAddress = errors.New("child and parent host addresses must be the same")
 
-	// ErrInvalidName is returned when the given address name and its parent name are the same.
-	ErrInvalidName = errors.New("child name and parent name must be different")
-
 	// ErrInvalidActorSystem is returned when the given address actor system and its parent actor system are different.
 	ErrInvalidActorSystem = errors.New("child and parent actor systems must be the same")
 )

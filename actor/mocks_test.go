@@ -2960,6 +2960,49 @@ func (x *MockShutdownHookWithoutRecovery) Recovery() *ShutdownHookRecovery {
 	return nil
 }
 
+// MockSpawningShutdownHook spawns actors while the system is shutting down and
+// records the outcomes. Hooks run once the system is marked as shutting down and
+// before any actor is stopped, so parent is still running when Execute runs.
+type MockSpawningShutdownHook struct {
+	// parent is the running actor the hook spawns a child under.
+	parent *PID
+	// spawnErrs holds the error of each spawn, keyed by the API called.
+	spawnErrs map[string]error
+}
+
+// Execute spawns through each local spawn API and records the errors.
+func (x *MockSpawningShutdownHook) Execute(ctx context.Context, system ActorSystem) error {
+	x.spawnErrs = make(map[string]error)
+
+	_, x.spawnErrs["Spawn"] = system.Spawn(ctx, "late-actor", NewMockActor())
+	_, x.spawnErrs["SpawnNamedFromFunc"] = system.SpawnNamedFromFunc(ctx, "late-func", func(context.Context, any) error { return nil })
+	_, x.spawnErrs["SpawnChild"] = x.parent.SpawnChild(ctx, "late-child", NewMockActor())
+	return nil
+}
+
+// Recovery returns nil so the hook runs without recovery.
+func (x *MockSpawningShutdownHook) Recovery() *ShutdownHookRecovery {
+	return nil
+}
+
+// MockInvalidNameSpawner spawns a child under an invalid name when it starts,
+// which is refused.
+type MockInvalidNameSpawner struct{}
+
+// PreStart does nothing.
+func (x *MockInvalidNameSpawner) PreStart(*Context) error { return nil }
+
+// Receive attempts the spawn on PostStart, which reports the failure through
+// ReceiveContext.Err.
+func (x *MockInvalidNameSpawner) Receive(ctx *ReceiveContext) {
+	if _, ok := ctx.Message().(*PostStart); ok {
+		ctx.Spawn("invalid name", NewMockActor())
+	}
+}
+
+// PostStop does nothing.
+func (x *MockInvalidNameSpawner) PostStop(*Context) error { return nil }
+
 // MockStateStore is the extension contract backing the persistent actor and grain mocks.
 type MockStateStore interface {
 	extension.Extension

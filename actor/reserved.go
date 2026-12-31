@@ -74,6 +74,12 @@ func isSystemName(name string) bool {
 	return strings.HasPrefix(name, reservedNamesPrefix)
 }
 
+// isRelocationWorkerName reports whether name belongs to a relocation worker,
+// the system actor the relocator spawns for each departed node.
+func isRelocationWorkerName(name string) bool {
+	return strings.HasPrefix(name, reservedNames[relocationWorkerType])
+}
+
 // isReliableDeliveryControllerName reports whether name belongs to one of the
 // reserved reliable-delivery controller namespaces.
 func isReliableDeliveryControllerName(name string) bool {

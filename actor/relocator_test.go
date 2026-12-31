@@ -32,16 +32,19 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/tochemey/goakt/v4/errors"
 	"github.com/tochemey/goakt/v4/eventstream"
 	"github.com/tochemey/goakt/v4/internal/address"
+	"github.com/tochemey/goakt/v4/internal/cluster"
 	"github.com/tochemey/goakt/v4/internal/internalpb"
 	dynaport "github.com/tochemey/goakt/v4/internal/net"
 	"github.com/tochemey/goakt/v4/internal/pause"
 	"github.com/tochemey/goakt/v4/internal/tlstest"
 	"github.com/tochemey/goakt/v4/log"
+	mockscluster "github.com/tochemey/goakt/v4/mocks/cluster"
 	"github.com/tochemey/goakt/v4/reentrancy"
 	"github.com/tochemey/goakt/v4/remote"
 	"github.com/tochemey/goakt/v4/supervisor"
@@ -356,6 +359,56 @@ func TestRelocatorRebalanceForReDepartedAddressIsNotSkipped(t *testing.T) {
 	require.False(t, inflight)
 	require.True(t, store.deleteCalled)
 	assert.Equal(t, "127.0.0.1:9000", store.deletedAddr)
+}
+
+// TestRelocationWorkerIsRemoved verifies that a relocation worker leaves the
+// actor tree once it is done, while the actor system keeps running: by stopping
+// itself after a relocation, and by its supervisor's directive after a panic, in
+// which case the relocator also releases the job the worker held.
+func TestRelocationWorkerIsRemoved(t *testing.T) {
+	const peersAddress = "127.0.0.1:9000"
+
+	relocate := func(t *testing.T, peers func(context.Context) ([]*cluster.Peer, error)) {
+		t.Helper()
+		ctx := t.Context()
+
+		system, err := NewActorSystem("test", WithLogger(log.DiscardLogger))
+		require.NoError(t, err)
+		require.NoError(t, system.Start(ctx))
+
+		clusterMock := mockscluster.NewCluster(t)
+		clusterMock.EXPECT().Peers(mock.Anything).RunAndReturn(peers).Once()
+
+		sys := system.(*actorSystem)
+		sys.locker.Lock()
+		sys.cluster = clusterMock
+		sys.locker.Unlock()
+
+		manager, err := sys.configPID(ctx, reservedName(rebalancerType), newRelocator(nil), asSystem(), WithLongLived())
+		require.NoError(t, err)
+		require.NoError(t, sys.attachSystemActor(sys.systemGuardian, manager))
+
+		peerState := internalpb.PeerState_builder{Host: "127.0.0.1", PeersPort: 9000}.Build()
+		require.True(t, sys.beginRelocation(peersAddress, peerState))
+		require.NoError(t, Tell(ctx, manager, internalpb.Rebalance_builder{PeerState: peerState}.Build()))
+
+		require.Eventually(t, func() bool {
+			_, inflight := sys.relocationJob(peersAddress)
+			return !inflight && len(sys.tree().children(manager)) == 0
+		}, 5*time.Second, 10*time.Millisecond)
+
+		assert.True(t, manager.IsRunning())
+		require.ErrorIs(t, manager.Shutdown(ctx), errors.ErrShutdownForbidden)
+		require.NoError(t, system.Stop(context.Background()))
+	}
+
+	t.Run("After a relocation", func(t *testing.T) {
+		relocate(t, func(context.Context) ([]*cluster.Peer, error) { return nil, nil })
+	})
+
+	t.Run("After a panic", func(t *testing.T) {
+		relocate(t, func(context.Context) ([]*cluster.Peer, error) { panic("boom") })
+	})
 }
 
 func TestRelocation(t *testing.T) {

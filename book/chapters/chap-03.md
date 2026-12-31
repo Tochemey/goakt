@@ -254,7 +254,7 @@ flowchart TD
     CR --> S12["12 deferred: unregister metrics, reset, signal dispatchers, flush logger"]
 ```
 
-1. **Mark the system as shutting down** (`actorSystem.shutdown` in `actor/actor_system.go`). From this point `PID.doReceive` refuses every non-system message with `ErrSystemShuttingDown` (`actor/pid.go`), so no new user work enters any mailbox.
+1. **Mark the system as shutting down** (`actorSystem.shutdown` in `actor/actor_system.go`). From this point `PID.doReceive` refuses every non-system message with `ErrSystemShuttingDown` (`actor/pid.go`), so no new user work enters any mailbox. `actorSystem.runSpawnActivation` (`actor/spawn.go`) refuses every new local actor with `ErrActorSystemNotStarted`, so the tree that step 8 stops no longer grows.
 2. **Stop background loops** with the caller's context: eviction ([Chapter 10, §10.7](chap-10.md#107-system-eviction)), passivation manager, scheduler ([Chapter 11, §11.1](chap-11.md#111-the-scheduler)) (`actorSystem.shutdown` in `actor/actor_system.go`).
 3. **Snapshot the local user actors** (`actorSystem.localActors` in `actor/actor_system.go`). Reserved-name actors are excluded. The cluster leave in step 11 uses this list to withdraw their registry records.
 4. **Bound the rest by `shutdownTimeout`** (`actorSystem.shutdown` in `actor/actor_system.go`). Step 2 is not covered by this bound.
@@ -285,7 +285,7 @@ Persistence takes every peer sorted oldest first, because the oldest member is t
 Every step above that stops an actor ends in `PID.Shutdown` (`actor/pid.go`; [Chapter 4](chap-04.md)), which makes the first two checks and then calls `PID.stop` for the last two:
 
 1. A remote PID forwards the stop over remoting.
-2. A system actor refuses with `ErrShutdownForbidden` unless the system is stopping. Reliable-delivery controller companions are the exception.
+2. A system actor refuses with `ErrShutdownForbidden` unless the system is stopping. Reliable-delivery controller companions and relocation workers ([Chapter 21, §21.9](chap-21.md#219-the-relocator-and-its-workers)) are the exceptions.
 3. Under `stopLocker`, an actor that is not running returns `nil`: it was already stopped or passivated.
 4. Set `stoppingState`, unregister from passivation, call `doStop`, and then publish `ActorStopped` to the event stream when someone subscribes and record the stop in the actor-kind metrics.
 

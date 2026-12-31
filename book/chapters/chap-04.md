@@ -84,6 +84,8 @@ Unless another file is named, the functions in this section are in `actor/actor_
 
 **Step 2. Serialise on the name.** The rest runs inside `runSpawnActivation`, keyed by the actor's address string (`actorSystem.runSpawnActivation` in `actor/spawn.go`). The group is a `spawnActivationGroup` (`actor/spawn_activation.go`), the part of singleflight a spawn needs and nothing more: the first caller for a key runs the spawn on its own goroutine, and concurrent spawns of the same name join that execution and share its result. The key is the string of the address, which carries no incarnation ID, so it is the same for every caller. `Spawn` mints that address with `actorAddress` and hands the same one to `configPIDAt` instead of minting a second; `SpawnNamedFromFunc` and the singleton spawn key the group with `actorReference` and let `configPID` mint the address that the PID carries.
 
+`runSpawnActivation` first refuses with `ErrActorSystemNotStarted` when the system is shutting down. Every local spawn passes through it, child spawns included, so one check covers them all. The check in step 1 is not enough: `actorSystem.Running` stays true until shutdown has finished. Without the refusal, actors that are still running could add children as fast as `Stop` removes them, and `Stop` would not return.
+
 `runSpawnActivation`'s comment spells out three subtleties:
 
 - A waiter whose own context ends stops waiting, but the spawn carries on for the others.
@@ -282,7 +284,7 @@ The incarnation ID tells two lives of the same name apart: it fences registry wr
 
 - A non-empty name of at most 255 bytes (`maxNameLength`) matching `^[a-zA-Z0-9][a-zA-Z0-9-_\.]*$`, checked by a loop over the bytes rather than a regular expression because every spawn runs it (`validName`). Dots are allowed, though the error message does not mention them (`errInvalidNamePattern`). The system name must match the same pattern.
 - A valid host and port, and a valid incarnation UUID.
-- For a child: the same system (compared case-insensitively), host and port as its parent, and a name different from its parent's own name. A grandchild may reuse its grandparent's name.
+- For a child: the same system (compared case-insensitively), host and port as its parent. It may have the same name as its parent or any other ancestor, because actors are told apart by their full path.
 
 An address is validated once. `Validate` memoises its result (`validateOnce`), and a child's validation, which recurses into its parent, reads the parent's memoised result rather than re-validating every ancestor; that is what keeps the cost of a child spawn from growing with its depth. `configPIDAt` does not validate the address itself, `newPID` does.
 

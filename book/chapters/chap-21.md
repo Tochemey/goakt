@@ -307,7 +307,7 @@ On `Rebalance`, `relocator.startWorker` (`actor/relocator.go`):
 
 There is no per-address check here: `beginRelocation` already gates dispatch, so every `Rebalance` is a new job.
 
-**A worker that dies.** The worker does all its bookkeeping, outcome event, snapshot deletion and `endRelocation`, before it stops. So when its `Terminated` arrives, `relocator.handleTerminated` finds the registered job only if the worker died abnormally. It compares the snapshot **pointer**: local tells pass messages by reference, so the registered snapshot is the very one the worker held, and a stale `Terminated` cannot abort a newer job for the same address (`workerJob` in `actor/relocator.go`).
+**A worker that dies.** A worker is a system actor that `PID.Shutdown` lets stop while the system runs (`isRelocationWorkerName` in `actor/reserved.go`), so it can stop itself when done and its supervisor can stop it on a panic. The worker does all its bookkeeping, outcome event, snapshot deletion and `endRelocation`, before it stops. So when its `Terminated` arrives, `relocator.handleTerminated` finds the registered job only if the worker died abnormally. It compares the snapshot **pointer**: local tells pass messages by reference, so the registered snapshot is the very one the worker held, and a stale `Terminated` cannot abort a newer job for the same address (`workerJob` in `actor/relocator.go`).
 
 **Abort.** `relocator.abortRelocation` reports the loss with the shared abort rule, deletes the snapshot and releases the job. The rule (`actorSystem.reportAbortedRelocation` in `actor/actor_system.go`), also used when the worker cannot read the peers:
 

@@ -2892,6 +2892,59 @@ func TestRunSpawnActivationHonorsCallerContext(t *testing.T) {
 	<-winnerDone
 }
 
+// TestRunSpawnActivationRefusedDuringShutdown verifies that no local spawn runs
+// once the system is shutting down, whether or not it is coordinated by a key.
+func TestRunSpawnActivationRefusedDuringShutdown(t *testing.T) {
+	for _, key := range []string{"", "key"} {
+		t.Run(fmt.Sprintf("With key %q", key), func(t *testing.T) {
+			x := new(actorSystem)
+			want := new(PID)
+			runs := 0
+			spawn := func() (*PID, error) {
+				runs++
+				return want, nil
+			}
+
+			pid, err := x.runSpawnActivation(context.Background(), key, spawn)
+			require.NoError(t, err)
+			require.Same(t, want, pid)
+
+			x.shuttingDown.Store(true)
+
+			pid, err = x.runSpawnActivation(context.Background(), key, spawn)
+			require.ErrorIs(t, err, gerrors.ErrActorSystemNotStarted)
+			require.Nil(t, pid)
+			require.Equal(t, 1, runs, "the refused spawn must not run")
+		})
+	}
+}
+
+// TestSpawnRefusedDuringShutdown verifies that an actor cannot be spawned while
+// Stop runs, even under a parent that is still running: an actor that keeps
+// spawning children would otherwise add them as fast as Stop removes them, and
+// Stop would not return.
+func TestSpawnRefusedDuringShutdown(t *testing.T) {
+	ctx := context.Background()
+	hook := new(MockSpawningShutdownHook)
+
+	system, err := NewActorSystem("test", WithLogger(log.DiscardLogger), WithCoordinatedShutdown(hook))
+	require.NoError(t, err)
+	require.NoError(t, system.Start(ctx))
+
+	hook.parent, err = system.Spawn(ctx, "parent", NewMockActor())
+	require.NoError(t, err)
+	_, err = hook.parent.SpawnChild(ctx, "child", NewMockActor())
+	require.NoError(t, err)
+
+	require.NoError(t, system.Stop(ctx))
+
+	require.Len(t, hook.spawnErrs, 3)
+
+	for api, spawnErr := range hook.spawnErrs {
+		assert.ErrorIs(t, spawnErr, gerrors.ErrActorSystemNotStarted, api)
+	}
+}
+
 // TestRunSpawnActivationRetriesInheritedCancellation verifies a waiter does not
 // fail with a cancellation that was never its own: when the winning caller's
 // context aborts the shared spawn, a waiter whose context is still live re-runs

@@ -140,9 +140,8 @@ func TestAddressValidate(t *testing.T) {
 	t.Run("Parent name reuse", func(t *testing.T) {
 		parent := New("child", "system", "host", 1234)
 		child := NewWithParent("child", "system", "host", 1234, parent)
-		err := child.Validate()
-		assert.Error(t, err)
-		assert.ErrorIs(t, err, ErrInvalidName)
+		require.NoError(t, child.Validate())
+		assert.Equal(t, "child/child", child.QualifiedName())
 	})
 
 	t.Run("With actor name too long", func(t *testing.T) {

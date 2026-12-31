@@ -30,6 +30,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	goakt "github.com/tochemey/goakt/v4/actor"
 	"github.com/tochemey/goakt/v4/discovery/static"
@@ -104,7 +105,7 @@ func main() {
 		actorSystem, err = goakt.NewActorSystem("memleak1",
 			goakt.WithLogger(logger),
 			goakt.WithActorInitMaxRetries(1),
-			goakt.WithShutdownTimeout(10),
+			goakt.WithShutdownTimeout(10*time.Second),
 			goakt.WithRemote(remote.NewConfig("localhost", 50022)),
 			goakt.WithoutRelocation(),
 			goakt.WithCluster(clusterConfig),
@@ -146,6 +147,8 @@ func main() {
 			panic(err)
 		}
 	}
+
+	logger.Info("Finish spawning the actors")
 
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, syscall.SIGTERM)

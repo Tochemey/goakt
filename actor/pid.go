@@ -1054,6 +1054,7 @@ func (pid *PID) LatestProcessedDuration() time.Duration {
 // If a running child with the same name already exists, its PID is returned without creating a new one.
 // If that child is not running, because it is suspended, stopping or restarting, ErrActorAlreadyExists is returned.
 // Returns ErrNotLocal for remote PIDs and ErrDead if this actor is not running.
+// Returns ErrActorSystemNotStarted once the actor system is shutting down.
 //
 // A child without WithSupervisor gets the actor system's default supervisor (see
 // WithDefaultSupervisor). A child is placed on its parent's node, so WithRole, which
@@ -1699,12 +1700,14 @@ func (pid *PID) Shutdown(ctx context.Context) error {
 	}
 
 	// we should never shutdown system actors unless the whole system is
-	// terminating. Endpoint-owned reliable-delivery controllers are the one
-	// exception: their reserved identity hides them from every public API, yet
-	// spawn rollback, endpoint subtree shutdown, and their own terminal
-	// self-stop must all be able to stop them while the system keeps running.
+	// terminating. There are two exceptions, whose reserved identity hides them
+	// from every public API. Endpoint-owned reliable-delivery controllers must be
+	// stoppable by spawn rollback, endpoint subtree shutdown, and their own
+	// terminal self-stop while the system keeps running. A relocation worker
+	// lives for one relocation: it stops itself when done, and its supervisor
+	// stops it on a panic.
 	if actoryStem := pid.ActorSystem(); actoryStem != nil {
-		if !actoryStem.isStopping() && isSystemName(pid.Name()) && pid.reliableCompanion() == nil {
+		if !actoryStem.isStopping() && isSystemName(pid.Name()) && pid.reliableCompanion() == nil && !isRelocationWorkerName(pid.Name()) {
 			pid.getLogger().Warnf("attempt to shutdown system actor=%s", pid.Name())
 			return gerrors.ErrShutdownForbidden
 		}
@@ -3599,10 +3602,9 @@ func (pid *PID) notifyParent(signal *supervisionSignal) {
 
 	directive, ok := pid.directiveFor(signal)
 	if !ok {
-		if pid.getLogger().Enabled(log.DebugLevel) {
-			pid.getLogger().Debugf("no supervisor directive found for error: %s", errorType(signal.Err()))
-		}
-
+		// nothing reinstates the actor and its parent is not told, so the log is
+		// where the reason shows
+		pid.getLogger().Warnf("actor=%s suspended: no supervisor directive found for error=%s: %v", pid.Name(), errorType(signal.Err()), signal.Err())
 		pid.suspend(signal.Err().Error())
 		return
 	}

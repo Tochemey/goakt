@@ -8861,6 +8861,38 @@ func TestRecordFault(t *testing.T) {
 	require.EqualValues(t, 2, pid.recordFault(time.Minute))
 }
 
+func TestSuspendedWithoutDirectiveIsLogged(t *testing.T) {
+	const warning = "actor=spawner suspended: no supervisor directive found for error=errors.errorString: must contain only word characters"
+
+	start := func(t *testing.T, opts ...SpawnOption) (ActorSystem, *PID, *bytes.Buffer) {
+		t.Helper()
+
+		buffer := new(bytes.Buffer)
+		system, err := NewActorSystem("test", WithLogger(log.NewZap(log.WarningLevel, buffer)))
+		require.NoError(t, err)
+		require.NoError(t, system.Start(t.Context()))
+
+		pid, err := system.Spawn(t.Context(), "spawner", new(MockInvalidNameSpawner), opts...)
+		require.NoError(t, err)
+		return system, pid, buffer
+	}
+
+	t.Run("With no rule for the error", func(t *testing.T) {
+		system, pid, buffer := start(t)
+		require.Eventually(t, pid.IsSuspended, 3*time.Second, 10*time.Millisecond)
+		require.NoError(t, system.Stop(context.Background()))
+		assert.Contains(t, buffer.String(), warning)
+	})
+
+	t.Run("With a rule for any error", func(t *testing.T) {
+		system, pid, buffer := start(t, WithSupervisor(supervisor.NewSupervisor(supervisor.WithAnyErrorDirective(supervisor.ResumeDirective))))
+		require.Eventually(t, func() bool { return pid.failureCount.Load() == 1 }, 3*time.Second, 10*time.Millisecond)
+		assert.False(t, pid.IsSuspended())
+		require.NoError(t, system.Stop(context.Background()))
+		assert.NotContains(t, buffer.String(), "no supervisor directive found")
+	})
+}
+
 func TestSupervisorRestartBudget(t *testing.T) {
 	ctx := context.TODO()
 	host := "127.0.0.1"
